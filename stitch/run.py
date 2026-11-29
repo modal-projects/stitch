@@ -22,10 +22,12 @@ class PoolConfig:
     gpu: str
     cpu: float | None = None
     memory: int | None = None
+    ephemeral_disk: int | None = None
     min_containers: int = 1
     max_containers: int | None = None
     buffer_containers: int | None = None
     target_concurrency: float | None = None
+    scaleup_window: int | None = None
     scaledown_window: int | None = None
     # Covers checkpoint load plus catch-up across publications.
     startup_timeout: int = 3600
@@ -34,7 +36,21 @@ class PoolConfig:
     routing_region: str = "us-east"
     compute_region: str | list[str] | None = None
     experimental_options: dict[str, str | bool | int] = field(default_factory=dict)
+    secrets: list[str] = field(default_factory=list)
     autoscale: bool = False
+
+    def __post_init__(self):
+        if self.ephemeral_disk is not None and self.ephemeral_disk <= 0:
+            raise ValueError(
+                f"ephemeral_disk must be positive (MiB), got {self.ephemeral_disk!r}"
+            )
+        if self.scaleup_window is not None and self.scaleup_window < 0:
+            raise ValueError(
+                f"scaleup_window must be non-negative, got {self.scaleup_window!r}"
+            )
+        for name in self.secrets:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"secret name must be a non-blank str, got {name!r}")
 
 
 @dataclass(frozen=True)

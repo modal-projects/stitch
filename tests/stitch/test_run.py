@@ -88,3 +88,26 @@ def test_run_config_adapters_refuses_attention_dp_and_resolves_volume():
                 server_args={"--attn-dp-size": "4", "--enable-lora": ""}
             ),
         )
+
+
+def test_pool_config_container_options_validation_and_json_roundtrip():
+    cfg = _config(
+        pool=PoolConfig(
+            gpu="B200:4",
+            ephemeral_disk=550_000,
+            scaleup_window=15,
+            secrets=["hf-token", "wandb"],
+        )
+    )
+    restored = RunConfig.from_json(cfg.to_json())
+    assert restored == cfg
+    assert restored.pool.ephemeral_disk == 550_000
+    assert restored.pool.scaleup_window == 15
+    assert restored.pool.secrets == ["hf-token", "wandb"]
+
+    with pytest.raises(ValueError, match="ephemeral_disk"):
+        PoolConfig(gpu="B200:4", ephemeral_disk=0)
+    with pytest.raises(ValueError, match="scaleup_window"):
+        PoolConfig(gpu="B200:4", scaleup_window=-1)
+    with pytest.raises(ValueError, match="secret name"):
+        PoolConfig(gpu="B200:4", secrets=["valid", "  "])

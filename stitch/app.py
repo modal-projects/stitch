@@ -431,12 +431,19 @@ def _node(cls):
     else config.pool.max_containers,
     buffer_containers=config.pool.buffer_containers,
     target_concurrency=config.pool.target_concurrency,
+    scaleup_window=config.pool.scaleup_window,
     scaledown_window=config.pool.scaledown_window,
     exit_grace_period=config.pool.exit_grace_period,
     routing_region=config.pool.routing_region,
     compute_region=config.pool.compute_region,
     cpu=config.pool.cpu,
     memory=config.pool.memory,
+    ephemeral_disk=config.pool.ephemeral_disk,
+    secrets=(
+        [modal.Secret.from_name(name) for name in config.pool.secrets]
+        if config.pool.secrets
+        else None
+    ),
     volumes=engine_volumes,
     env=ENV,
     experimental_options=config.server_options,
