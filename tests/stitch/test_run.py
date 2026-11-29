@@ -1,10 +1,12 @@
 import hashlib
+import json
 import re
 
 import pytest
 
+from stitch import GpuOverride
 from stitch.control import Clocks
-from stitch.run import PoolConfig, RunConfig
+from stitch.run import PoolConfig, RunConfig, is_whole_node_gpu
 from stitch.sglang import SGLangConfig
 
 
@@ -89,25 +91,118 @@ def test_run_config_adapters_refuses_attention_dp_and_resolves_volume():
             ),
         )
 
-
-def test_pool_config_container_options_validation_and_json_roundtrip():
-    cfg = _config(
-        pool=PoolConfig(
-            gpu="B200:4",
-            ephemeral_disk=550_000,
-            scaleup_window=15,
-            secrets=["hf-token", "wandb"],
+    with pytest.raises(ValueError, match="attention DP"):
+        _config(
+            volumes={
+                "/checkpoints": "miles-checkpoints",
+                "/versions": "gpu-delta-tests",
+                "/adapters": "stitch-adapters",
+            },
+            adapters="/adapters/r1",
+            engine=SGLangConfig(
+                server_args={"--tp-size": "4", "--enable-lora": ""},
+                gpu_overrides={
+                    "B300:4": GpuOverride(args={"--attn-dp-size": "4"}),
+                },
+            ),
         )
-    )
-    restored = RunConfig.from_json(cfg.to_json())
-    assert restored == cfg
-    assert restored.pool.ephemeral_disk == 550_000
-    assert restored.pool.scaleup_window == 15
-    assert restored.pool.secrets == ["hf-token", "wandb"]
+
+
+def test_pool_config_gpu_fallback_validation_and_whole_node_detection():
+    # Single str and fallback list[str] are both accepted.
+    assert PoolConfig(gpu="B200:4").gpu == "B200:4"
+    assert PoolConfig(gpu=["B300:4", "B200:4", "H200:4"]).gpu == [
+        "B300:4",
+        "B200:4",
+        "H200:4",
+    ]
+    assert PoolConfig(gpu=["B300:4", "B200:8"]).gpu == ["B300:4", "B200:8"]
+
+    # Invalid GPU specs and lists are rejected.
+    for bad_gpu in (
+        "",
+        "   ",
+        [],
+        ["B200:4", ""],
+        ["B200:4", "  "],
+        ":4",
+        "B200:0",
+        "B200:-2",
+        "B200:abc",
+        "B200:",
+        "B200:4:2",
+    ):
+        with pytest.raises(ValueError):
+            PoolConfig(gpu=bad_gpu)
 
     with pytest.raises(ValueError, match="ephemeral_disk"):
         PoolConfig(gpu="B200:4", ephemeral_disk=0)
     with pytest.raises(ValueError, match="scaleup_window"):
         PoolConfig(gpu="B200:4", scaleup_window=-1)
+
+    # Whole-node detection applies @modal.clustered(size=1) iff EVERY spec is whole-node and has no '+'.
+    assert is_whole_node_gpu("B200:8") is True
+    assert is_whole_node_gpu("A10:4") is True
+    assert is_whole_node_gpu("A10!:4") is True
+    assert is_whole_node_gpu(["B300:8", "B200:8"]) is True
+    assert is_whole_node_gpu(["B300:8", "A10:4"]) is True
+    assert is_whole_node_gpu("B200:4") is False
+    assert is_whole_node_gpu("A10G:4") is False
+    assert is_whole_node_gpu(["B300:4", "B200:8"]) is False
+    assert is_whole_node_gpu(["B300:4", "B200:4"]) is False
+    assert is_whole_node_gpu("H100+H200:8") is False
+    assert is_whole_node_gpu(["B200:8", "H100+H200:8"]) is False
+
+
+def test_run_config_json_roundtrip_with_gpu_fallback_overrides_and_pool_options():
+    cfg = _config(
+        pool=PoolConfig(
+            gpu=["B300:4", "B200:8", "H200:8"],
+            ephemeral_disk=550_000,
+            scaleup_window=15,
+        ),
+        engine=SGLangConfig(
+            server_args={"--dp-size": "4", "--tp-size": "1", "--enable-lora": ""},
+            env={"FOO": "1"},
+            gpu_overrides={
+                "B300:4": GpuOverride(
+                    args={"--mem-fraction-static": "0.9", "--enable-lora": False},
+                    env={"BAR": "2"},
+                    checkpoint="/checkpoints/qwen-nvfp4",
+                ),
+                "H200": GpuOverride(
+                    args={"--tp-size": "2", "--disable-cuda-graph": True},
+                    checkpoint="/checkpoints/qwen-bf16",
+                ),
+            },
+        ),
+    )
+    restored = RunConfig.from_json(cfg.to_json())
+    assert restored == cfg
+    assert restored.pool.gpu == ["B300:4", "B200:8", "H200:8"]
+    assert restored.pool.ephemeral_disk == 550_000
+    assert restored.pool.scaleup_window == 15
+    assert isinstance(restored.engine.gpu_overrides["B300:4"], GpuOverride)
+    assert (
+        restored.engine.gpu_overrides["B300:4"].checkpoint == "/checkpoints/qwen-nvfp4"
+    )
+
+    # Older serialized configs without gpu_overrides / ephemeral_disk / scaleup_window / secrets still load.
+    legacy = json.loads(cfg.to_json())
+    legacy["engine"].pop("gpu_overrides")
+    legacy["pool"].pop("ephemeral_disk")
+    legacy["pool"].pop("scaleup_window")
+    legacy["pool"].pop("secrets")
+    legacy_cfg = RunConfig.from_json(json.dumps(legacy))
+    assert legacy_cfg.engine.gpu_overrides == {}
+    assert legacy_cfg.pool.ephemeral_disk is None
+    assert legacy_cfg.pool.scaleup_window is None
+    assert legacy_cfg.pool.secrets == []
+
+
+def test_pool_config_secrets_validation_and_json_roundtrip():
+    cfg = _config(pool=PoolConfig(gpu="B200:4", secrets=["hf-token", "wandb"]))
+    assert RunConfig.from_json(cfg.to_json()).pool.secrets == ["hf-token", "wandb"]
+
     with pytest.raises(ValueError, match="secret name"):
         PoolConfig(gpu="B200:4", secrets=["valid", "  "])

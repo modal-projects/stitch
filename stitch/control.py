@@ -63,6 +63,7 @@ class _Engine:
     adapters_seq: int = 0
     adapters_id: str | None = None
     adapters_behind_since: float | None = None
+    gpu: str | None = None
 
 
 class ControlService:
@@ -104,6 +105,7 @@ class ControlService:
         start_id: str | None,
         adapters_seq: int = 0,
         adapters_id: str | None = None,
+        gpu: str | None = None,
     ) -> dict:
         """Returns whether the engine may take traffic at `version` and adapters state, or {"exit": why}."""
         with self.condition:
@@ -111,7 +113,11 @@ class ControlService:
             if reason := self._exit_reason(engine_id, version, start_id):
                 return self._end(engine_id, reason)
             engine = self._heard(
-                engine_id, version, adapters_seq=adapters_seq, adapters_id=adapters_id
+                engine_id,
+                version,
+                adapters_seq=adapters_seq,
+                adapters_id=adapters_id,
+                gpu=gpu,
             )
             if self.head is None:
                 return {
@@ -145,6 +151,7 @@ class ControlService:
         adapters_id: str | None = None,
         adapters_seen: int | None = None,
         adapters_seen_id: str | None = None,
+        gpu: str | None = None,
     ) -> dict:
         """Waits until head or adapters advance past what the engine has seen, or returns {"exit": why}."""
         seen_seq = adapters_seq if adapters_seen is None else adapters_seen
@@ -154,7 +161,11 @@ class ControlService:
                 return self._end(engine_id, reason)
             # Only an engine taking traffic calls next: it is open even after a control restart.
             engine = self._heard(
-                engine_id, version, adapters_seq=adapters_seq, adapters_id=adapters_id
+                engine_id,
+                version,
+                adapters_seq=adapters_seq,
+                adapters_id=adapters_id,
+                gpu=gpu,
             )
             engine.open = True
             engine.busy = busy
@@ -571,11 +582,14 @@ class ControlService:
         *,
         adapters_seq: int | None = None,
         adapters_id: str | None = None,
+        gpu: str | None = None,
     ) -> _Engine:
         now = time.monotonic()
         engine = self.engines.setdefault(engine_id, _Engine(version, now))
         # A call sent before a later one may arrive after it; an engine's version only grows.
         engine.version, engine.heard = max(engine.version, version), now
+        if gpu is not None:
+            engine.gpu = gpu
         if self.head is None or version >= self.head:
             engine.behind_since = None
         elif engine.behind_since is None:
@@ -647,10 +661,25 @@ class ControlService:
 
     def _status(self) -> dict:
         self._sweep()
+        serving = self._serving()
+        engines = [
+            {
+                "id": engine_id,
+                "state": "serving" if engine_id in serving else "catching_up",
+                "gpu": engine.gpu,
+                "busy": engine.busy,
+                "version": engine.version,
+                "adapters_seq": engine.adapters_seq,
+            }
+            for engine_id, engine in sorted(self.engines.items())
+        ]
         return {
             "head": self.head,
-            "serving": Counter(e.version for e in self._serving().values()),
+            "serving": Counter(e.version for e in serving.values()),
             "catching_up": sum(not e.open for e in self.engines.values()),
+            "gpus": dict(Counter(e.gpu for e in serving.values() if e.gpu is not None)),
             "adapters_seq": self.adapters_seq,
             "adapters_mode": self.adapters_mode,
+            "mode": self.adapters_mode,
+            "engines": engines,
         }

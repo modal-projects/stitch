@@ -16,8 +16,8 @@ import modal
 
 from stitch.control import ControlService, Failed, Refused
 from stitch.engine import AdapterStage, ControlClient, EngineContainer
-from stitch.run import RunConfig
-from stitch.sglang import SGLang
+from stitch.run import RunConfig, is_whole_node_gpu
+from stitch.sglang import SGLang, resolve_for_gpu
 from stitch.solver import Solver
 
 PORT = 8000
@@ -131,6 +131,7 @@ class Control:
         start_id: str | None,
         adapters_seq: int = 0,
         adapters_id: str | None = None,
+        gpu: str | None = None,
     ) -> dict:
         return self.service.open(
             engine_id,
@@ -138,6 +139,7 @@ class Control:
             start_id,
             adapters_seq=adapters_seq,
             adapters_id=adapters_id,
+            gpu=gpu,
         )
 
     @modal.method()
@@ -152,6 +154,7 @@ class Control:
         adapters_id: str | None = None,
         adapters_seen: int | None = None,
         adapters_seen_id: str | None = None,
+        gpu: str | None = None,
     ) -> dict:
         return self.service.next(
             engine_id,
@@ -163,6 +166,7 @@ class Control:
             adapters_id=adapters_id,
             adapters_seen=adapters_seen,
             adapters_seen_id=adapters_seen_id,
+            gpu=gpu,
         )
 
     @modal.method()
@@ -357,18 +361,37 @@ def compile_cache_key(
     return "__".join(re.sub(r"[^A-Za-z0-9._-]", "_", part) for part in parts)
 
 
-class CompileCache:
-    """Stores compiled kernels as one archive per image/overlay/GPU/model on a shared Volume."""
-
-    def __init__(self, volume: modal.Volume):
-        gpu = subprocess.run(
+def _detect_gpu() -> tuple[str, int]:
+    """Returns `(gpu_name, gpu_count)` for this container via `nvidia-smi`."""
+    lines = [
+        line.strip()
+        for line in subprocess.run(
             ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
             capture_output=True,
             text=True,
             check=True,
-        ).stdout.splitlines()[0]
+        ).stdout.splitlines()
+        if line.strip()
+    ]
+    if not lines:
+        raise RuntimeError("nvidia-smi reported no GPUs")
+    return lines[0], len(lines)
+
+
+class CompileCache:
+    """Stores compiled kernels as one archive per image/overlay/GPU/model on a shared Volume."""
+
+    def __init__(
+        self,
+        volume: modal.Volume,
+        gpu: str | None = None,
+        checkpoint: str | None = None,
+    ):
+        if gpu is None:
+            gpu, _ = _detect_gpu()
+        resolved_checkpoint = config.checkpoint if checkpoint is None else checkpoint
         name = compile_cache_key(
-            config.image, config.image_commands, gpu, config.checkpoint
+            config.image, config.image_commands, gpu, resolved_checkpoint
         )
         self.volume, self.archive = volume, Path(COMPILE_CACHE_MOUNT, f"{name}.tar")
         self.restored = 0
@@ -414,8 +437,7 @@ def _file_count(folder: Path) -> int:
 
 def _node(cls):
     """Wraps a whole-node engine (4 A10 or 8 other GPUs) as a single-node cluster."""
-    gpu_type, _, count = config.pool.gpu.upper().partition(":")
-    if "+" in gpu_type or int(count or 1) != (4 if gpu_type == "A10" else 8):
+    if not is_whole_node_gpu(config.pool.gpu):
         return cls
     return modal.clustered(size=1)(cls)
 
@@ -452,14 +474,23 @@ def _node(cls):
 class EnginePool:
     @modal.enter()
     def enter(self):
-        cache = CompileCache(compile_cache_volume) if compile_cache_volume else None
+        gpu_name, gpu_count = _detect_gpu()
+        logger.info("scheduled on %dx %s", gpu_count, gpu_name)
+        engine_config, checkpoint = resolve_for_gpu(
+            config.engine, config.checkpoint, gpu_name, gpu_count
+        )
+        cache = (
+            CompileCache(compile_cache_volume, gpu=gpu_name, checkpoint=checkpoint)
+            if compile_cache_volume
+            else None
+        )
         engine = SGLang(
-            config.checkpoint,
+            checkpoint,
             version=-1,
             port=PORT,
             config=dataclasses.replace(
-                config.engine,
-                env={**(cache.restore() if cache else {}), **config.engine.env},
+                engine_config,
+                env={**(cache.restore() if cache else {}), **engine_config.env},
             ),
             startup_timeout=config.pool.startup_timeout,
             engine_id=os.environ["MODAL_TASK_ID"],
@@ -479,6 +510,7 @@ class EnginePool:
             Path(config.versions),
             versions_volume.reload,
             adapter_stage=adapter_stage,
+            gpu=gpu_name,
         )
         self.container.enter()
         if cache:

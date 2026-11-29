@@ -2,10 +2,11 @@
 
 from stitch.control import Clocks
 from stitch.run import PoolConfig, Run, RunConfig, create_run
-from stitch.sglang import SGLangConfig
+from stitch.sglang import GpuOverride, SGLangConfig
 
 __all__ = [
     "Clocks",
+    "GpuOverride",
     "PoolConfig",
     "Run",
     "RunConfig",

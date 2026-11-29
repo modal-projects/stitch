@@ -6,7 +6,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from stitch.sglang import SGLang, SGLangConfig
+from stitch.sglang import (
+    GpuOverride,
+    SGLang,
+    SGLangConfig,
+    normalize_gpu_name,
+    resolve_for_gpu,
+)
 
 
 def test_sglang_config_dp_ranks_and_attention_dp():
@@ -252,3 +258,119 @@ def test_sglang_update_and_unload_lora(monkeypatch):
         ),
         ("/unload_lora_adapter", {"lora_name": "m1/sampler_weights/latest"}),
     ]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("NVIDIA B300 SXM6 AC", "B300"),
+        ("NVIDIA B200", "B200"),
+        ("NVIDIA H200", "H200"),
+        ("NVIDIA H200 SXM", "H200"),
+        ("NVIDIA H100 80GB HBM3", "H100"),
+        ("NVIDIA A100-SXM4-80GB", "A100"),
+        ("NVIDIA A10G", "A10G"),
+        ("NVIDIA A10", "A10"),
+        ("NVIDIA L40S", "L40S"),
+        ("Tesla T4", "T4"),
+        ("NVIDIA GB200", "GB200"),
+    ],
+)
+def test_normalize_gpu_name(raw, expected):
+    assert normalize_gpu_name(raw) == expected
+
+
+def test_resolve_for_gpu_lookup_order_flags_env_and_checkpoint():
+    base = SGLangConfig(
+        server_args={
+            "--tp-size": "4",
+            "--tp": "1",
+            "--mem-fraction-static=0.80": "",
+            "--enable-cuda-graph": "",
+            "--max-running-requests": "64",
+        },
+        env={"BASE": "1", "SHARED": "base"},
+        gpu_overrides={
+            "nvidia b300 sxm6 ac": GpuOverride(
+                args={"--tp-size": "1", "--custom-raw": True},
+                env={"SHARED": "raw"},
+                checkpoint="/ckpt/b300-raw",
+            ),
+            "B300:4": GpuOverride(
+                args={
+                    "--tp-size": "2",
+                    "--mem-fraction-static": "0.92",
+                    "--enable-cuda-graph": False,
+                    "--max-running-requests": None,
+                    "--disable-cuda-graph": True,
+                    "--kv-cache-dtype=fp8_e4m3": True,
+                },
+                env={"SHARED": "b300-4", "EXTRA": "yes"},
+                checkpoint="/ckpt/b300-nvfp4",
+            ),
+            "b300": GpuOverride(
+                args={"--tp-size": "8"},
+            ),
+            "H200": GpuOverride(
+                args={"--tp-size=4": "", "--mem-fraction-static": None},
+                env={"H200_OPT": "1"},
+            ),
+            "A100-80GB:4": GpuOverride(
+                args={"--tp-size": "4"},
+                checkpoint="/ckpt/a100-80g",
+            ),
+        },
+    )
+
+    # 1. Exact raw gpu_name beats family:count and family (case-insensitive).
+    cfg_raw, ckpt_raw = resolve_for_gpu(base, "/ckpt/base", "NVIDIA B300 SXM6 AC", 4)
+    assert cfg_raw.server_args["--tp-size"] == "1"
+    assert cfg_raw.server_args["--custom-raw"] == ""
+    assert cfg_raw.env == {"BASE": "1", "SHARED": "raw"}
+    assert ckpt_raw == "/ckpt/b300-raw"
+
+    # 2. family:count beats family; tests merging/replacing/removing --flag val, --flag=val, bool, None.
+    cfg_fc, ckpt_fc = resolve_for_gpu(base, "/ckpt/base", "NVIDIA B300", 4)
+    assert cfg_fc.server_args == {
+        "--tp-size": "2",
+        "--tp": "1",
+        "--mem-fraction-static": "0.92",
+        "--disable-cuda-graph": "",
+        "--kv-cache-dtype": "fp8_e4m3",
+    }
+    assert cfg_fc.env == {"BASE": "1", "SHARED": "b300-4", "EXTRA": "yes"}
+    assert ckpt_fc == "/ckpt/b300-nvfp4"
+
+    # 3. Falls back to family when family:count doesn't match.
+    cfg_fam, ckpt_fam = resolve_for_gpu(base, "/ckpt/base", "NVIDIA B300", 8)
+    assert cfg_fam.server_args["--tp-size"] == "8"
+    assert ckpt_fam == "/ckpt/base"
+
+    # 4. H200 family match with --flag=val and removing --flag=val from base.
+    cfg_h200, ckpt_h200 = resolve_for_gpu(base, "/ckpt/base", "NVIDIA H200", 8)
+    assert cfg_h200.server_args["--tp-size"] == "4"
+    assert "--mem-fraction-static" not in cfg_h200.server_args
+    assert "--mem-fraction-static=0.80" not in cfg_h200.server_args
+    assert cfg_h200.env == {"BASE": "1", "SHARED": "base", "H200_OPT": "1"}
+    assert ckpt_h200 == "/ckpt/base"
+
+    # 5. A100 memory variant matching.
+    _, ckpt_a100 = resolve_for_gpu(base, "/ckpt/base", "NVIDIA A100-SXM4-80GB", 4)
+    assert ckpt_a100 == "/ckpt/a100-80g"
+
+    # 6. Unmatched GPU returns original config and checkpoint unchanged.
+    cfg_none, ckpt_none = resolve_for_gpu(
+        base, "/ckpt/base", "NVIDIA H100 80GB HBM3", 8
+    )
+    assert cfg_none == base
+    assert ckpt_none == "/ckpt/base"
+
+
+def test_sglang_config_rejects_invalid_or_duplicate_gpu_overrides():
+    with pytest.raises(ValueError, match="duplicate"):
+        SGLangConfig(
+            server_args={},
+            gpu_overrides={"B300": GpuOverride(), "b300": GpuOverride()},
+        )
+    with pytest.raises(ValueError, match="non-blank"):
+        SGLangConfig(server_args={}, gpu_overrides={"  ": GpuOverride()})

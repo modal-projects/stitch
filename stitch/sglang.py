@@ -1,7 +1,9 @@
 """SGLang as Stitch's engine: one server in this container, synced through Miles gpu-delta."""
 
 import asyncio
+import dataclasses
 import json
+import re
 import secrets
 import time
 import urllib.error
@@ -11,6 +13,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 PAUSE_MODES = ("in_place", "retract")
+
+_GPU_FAMILY_RE = re.compile(
+    r"\b(GB300|GB200|B300|B200|B100|H200|H100|A100|A10G|A10|L40S|L40|L4|T4|V100)\b",
+    re.IGNORECASE,
+)
+_A100_MEM_RE = re.compile(r"\b(40|80)GB\b", re.IGNORECASE)
 
 
 class SGLangError(RuntimeError):
@@ -22,18 +30,79 @@ class SGLangError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class GpuOverride:
+    """Per-GPU adjustments applied at engine startup based on the scheduled GPU."""
+
+    args: dict[str, str | bool | None] = field(default_factory=dict)
+    env: dict[str, str] = field(default_factory=dict)
+    checkpoint: str | None = None
+
+
+def normalize_gpu_name(gpu_name: str) -> str:
+    """Normalizes an `nvidia-smi` GPU name (e.g. `'NVIDIA B300 SXM6 AC'`) to its family (`'B300'`)."""
+    cleaned = gpu_name.strip()
+    if match := _GPU_FAMILY_RE.search(cleaned):
+        return match.group(1).upper()
+    stripped = re.sub(r"^(?:NVIDIA|TESLA)\s+", "", cleaned, flags=re.IGNORECASE)
+    return (stripped.split()[0] if stripped else cleaned).upper()
+
+
+def _merge_server_args(
+    server_args: dict[str, str],
+    overrides: dict[str, str | bool | None],
+) -> dict[str, str]:
+    """Merges flag overrides into `server_args`, handling both `--flag val` and `--flag=val`."""
+    merged = dict(server_args)
+    for raw_key, value in overrides.items():
+        if "=" in raw_key:
+            flag, eq_val = raw_key.split("=", 1)
+        else:
+            flag, eq_val = raw_key, None
+        for existing in [k for k in merged if k == flag or k.startswith(f"{flag}=")]:
+            del merged[existing]
+        if value is None or value is False:
+            continue
+        if value is True:
+            merged[flag] = "" if eq_val is None else eq_val
+        elif isinstance(value, str):
+            merged[flag] = eq_val if eq_val is not None and value == "" else value
+        else:
+            raise TypeError(
+                f"GpuOverride.args[{raw_key!r}] must be str, bool, or None, got {type(value).__name__}"
+            )
+    return merged
+
+
+@dataclass(frozen=True)
 class SGLangConfig:
     """How each engine runs SGLang."""
 
     server_args: dict[str, str]
     env: dict[str, str] = field(default_factory=dict)
     pause_mode: str = "in_place"
+    gpu_overrides: dict[str, GpuOverride] = field(default_factory=dict)
 
     def __post_init__(self):
         if self.pause_mode not in PAUSE_MODES:
             raise ValueError(
                 f"pause mode {self.pause_mode!r} is not one of {PAUSE_MODES}"
             )
+        seen: dict[str, str] = {}
+        for key, override in self.gpu_overrides.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(
+                    f"gpu_overrides key must be a non-blank string, got {key!r}"
+                )
+            if not isinstance(override, GpuOverride):
+                raise TypeError(
+                    f"gpu_overrides[{key!r}] must be GpuOverride, got {type(override).__name__}"
+                )
+            norm = key.strip().lower()
+            if norm in seen:
+                raise ValueError(
+                    f"duplicate case-insensitive gpu_overrides keys {seen[norm]!r} and {key!r}"
+                )
+            seen[norm] = key
 
     @property
     def dp_ranks(self) -> int:
@@ -58,6 +127,48 @@ class SGLangConfig:
         return int(
             args.get("--attn-dp-size", args.get("--attention-data-parallel-size", "1"))
         )
+
+
+def resolve_for_gpu(
+    config: SGLangConfig,
+    checkpoint: str,
+    gpu_name: str,
+    gpu_count: int,
+) -> tuple[SGLangConfig, str]:
+    """Resolves `config` and `checkpoint` for a container's scheduled GPU.
+
+    Lookup order in `config.gpu_overrides` (all case-insensitive):
+    1. Exact raw `gpu_name` (e.g. `"NVIDIA B300 SXM6 AC"`)
+    2. `f"{family}:{gpu_count}"` (e.g. `"B300:4"`)
+    3. `family` (e.g. `"B300"`)
+    """
+    if not config.gpu_overrides:
+        return config, checkpoint
+    by_key = {k.strip().lower(): v for k, v in config.gpu_overrides.items()}
+    raw = gpu_name.strip().lower()
+    family = normalize_gpu_name(gpu_name).lower()
+    candidates = [raw]
+    if family == "a100" and (mem := _A100_MEM_RE.search(gpu_name)):
+        variant = f"a100-{mem.group(1)}gb"
+        candidates.extend((f"{variant}:{gpu_count}", variant))
+    candidates.extend((f"{family}:{gpu_count}", family))
+
+    override = None
+    for candidate in candidates:
+        if candidate in by_key:
+            override = by_key[candidate]
+            break
+    if override is None:
+        return config, checkpoint
+    resolved_config = dataclasses.replace(
+        config,
+        server_args=_merge_server_args(config.server_args, override.args),
+        env={**config.env, **override.env},
+    )
+    resolved_checkpoint = (
+        override.checkpoint if override.checkpoint is not None else checkpoint
+    )
+    return resolved_config, resolved_checkpoint
 
 
 class _Receiver:

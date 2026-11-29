@@ -71,6 +71,8 @@ class _FakeControl:
         self.failed_versions: list[int] = []
         self.next_busy_flags: list[bool] = []
         self.next_seen: list[tuple[int, int | None, str | None]] = []
+        self.open_gpus: list[str | None] = []
+        self.next_gpus: list[str | None] = []
         self.left = False
 
     def open(
@@ -79,7 +81,9 @@ class _FakeControl:
         start_id: str | None,
         adapters_seq: int = 0,
         adapters_id: str | None = None,
+        gpu: str | None = None,
     ) -> dict:
+        self.open_gpus.append(gpu)
         return self.open_replies.pop(0)
 
     def next(
@@ -92,9 +96,11 @@ class _FakeControl:
         adapters_id: str | None = None,
         adapters_seen: int | None = None,
         adapters_seen_id: str | None = None,
+        gpu: str | None = None,
     ) -> dict:
         self.next_busy_flags.append(busy)
         self.next_seen.append((adapters_seq, adapters_seen, adapters_seen_id))
+        self.next_gpus.append(gpu)
         return self.next_replies.pop(0)
 
     def served(self, version: int, stats: dict, start_id: str) -> dict:
@@ -303,3 +309,25 @@ def test_follow_commits_adapters_seq_only_after_adapters_synced_returns(tmp_path
 
     # While seq=1 RPC was in flight, container still exposed seq=0; while seq=2 RPC was in flight, seq=1.
     assert observed_in_rpc == [(0, "aid1"), (1, "aid1")]
+
+
+def test_engine_container_forwards_gpu_on_open_and_listen(tmp_path):
+    engine = _FakeEngine()
+    control = _FakeControl(
+        open_replies=[
+            {"open": True, "head": -1, "start_id": "s1", "publication": None}
+        ],
+        next_replies=[{"exit": "done"}],
+    )
+    container = EngineContainer(
+        engine,
+        control,
+        tmp_path,
+        lambda: None,
+        gpu="NVIDIA B300 SXM6 AC",
+    )
+    container.open()
+    assert control.open_gpus == ["NVIDIA B300 SXM6 AC"]
+    with pytest.raises(RuntimeError, match="done"):
+        container.listen()
+    assert control.next_gpus == ["NVIDIA B300 SXM6 AC"]

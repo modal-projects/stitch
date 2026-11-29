@@ -12,14 +12,57 @@ from pathlib import Path
 import modal
 
 from stitch.control import Clocks
-from stitch.sglang import SGLangConfig
+from stitch.sglang import GpuOverride, SGLangConfig, _merge_server_args
+
+
+def gpu_specs(gpu: str | list[str]) -> tuple[str, ...]:
+    """Validates `PoolConfig.gpu` and returns the ordered Modal GPU spec strings."""
+    if isinstance(gpu, str):
+        raw = [gpu]
+    elif isinstance(gpu, list):
+        raw = gpu
+    else:
+        raise TypeError(f"gpu must be str or list[str], got {type(gpu).__name__}")
+    if not raw:
+        raise ValueError("gpu must not be empty")
+    specs: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise TypeError(f"each gpu entry must be str, got {type(item).__name__}")
+        spec = item.strip()
+        if not spec:
+            raise ValueError("gpu entry must not be blank")
+        gpu_type, sep, count_str = spec.partition(":")
+        if not gpu_type.strip():
+            raise ValueError(f"invalid gpu spec: {item!r}")
+        if sep:
+            try:
+                count = int(count_str)
+            except ValueError:
+                raise ValueError(f"invalid gpu count in {item!r}") from None
+            if count <= 0 or count_str != str(count):
+                raise ValueError(f"invalid gpu count in {item!r}")
+        specs.append(spec)
+    return tuple(specs)
+
+
+def is_whole_node_gpu(gpu: str | list[str]) -> bool:
+    """True iff every GPU spec in `gpu` requests a full node (4 A10 or 8 other GPUs) with no `+`."""
+    for spec in gpu_specs(gpu):
+        gpu_type, _, count = spec.upper().partition(":")
+        if "+" in gpu_type:
+            return False
+        base = gpu_type.rstrip("!")
+        if int(count or 1) != (4 if base == "A10" else 8):
+            return False
+    return True
 
 
 @dataclass(frozen=True)
 class PoolConfig:
     """The engines' Modal Server: hardware and scaling settings."""
 
-    gpu: str
+    gpu: str | list[str]
     cpu: float | None = None
     memory: int | None = None
     ephemeral_disk: int | None = None
@@ -40,9 +83,10 @@ class PoolConfig:
     autoscale: bool = False
 
     def __post_init__(self):
+        gpu_specs(self.gpu)
         if self.ephemeral_disk is not None and self.ephemeral_disk <= 0:
             raise ValueError(
-                f"ephemeral_disk must be positive (MiB), got {self.ephemeral_disk!r}"
+                f"ephemeral_disk must be positive, got {self.ephemeral_disk!r}"
             )
         if self.scaleup_window is not None and self.scaleup_window < 0:
             raise ValueError(
@@ -70,10 +114,22 @@ class RunConfig:
     clocks: Clocks = Clocks()
 
     def __post_init__(self):
-        if self.adapters is not None and self.engine.attention_dp:
-            raise ValueError(
-                "adapters are not supported with attention DP (SGLang requires pinned adapters under attention DP)"
-            )
+        if self.adapters is not None:
+            if self.engine.attention_dp:
+                raise ValueError(
+                    "adapters are not supported with attention DP (SGLang requires pinned adapters under attention DP)"
+                )
+            for key, override in self.engine.gpu_overrides.items():
+                overridden = dataclasses.replace(
+                    self.engine,
+                    server_args=_merge_server_args(
+                        self.engine.server_args, override.args
+                    ),
+                )
+                if overridden.attention_dp:
+                    raise ValueError(
+                        f"adapters are not supported with attention DP (gpu_overrides[{key!r}] enables attention DP)"
+                    )
 
     @property
     def app_name(self) -> str:
@@ -121,10 +177,16 @@ class RunConfig:
     @classmethod
     def from_json(cls, text: str) -> "RunConfig":
         fields = json.loads(text)
+        engine_fields = dict(fields["engine"])
+        if "gpu_overrides" in engine_fields:
+            engine_fields["gpu_overrides"] = {
+                key: GpuOverride(**override)
+                for key, override in engine_fields["gpu_overrides"].items()
+            }
         return cls(
             **{
                 **fields,
-                "engine": SGLangConfig(**fields["engine"]),
+                "engine": SGLangConfig(**engine_fields),
                 "pool": PoolConfig(**fields["pool"]),
                 "clocks": Clocks(**fields["clocks"]),
             }

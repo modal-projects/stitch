@@ -204,9 +204,10 @@ class ControlClient:
         start_id: str | None,
         adapters_seq: int = 0,
         adapters_id: str | None = None,
+        gpu: str | None = None,
     ) -> dict:
         return self._call(
-            self.service.open, version, start_id, adapters_seq, adapters_id
+            self.service.open, version, start_id, adapters_seq, adapters_id, gpu
         )
 
     def next(
@@ -219,6 +220,7 @@ class ControlClient:
         adapters_id: str | None = None,
         adapters_seen: int | None = None,
         adapters_seen_id: str | None = None,
+        gpu: str | None = None,
     ) -> dict:
         return self._call(
             self.service.next,
@@ -230,6 +232,7 @@ class ControlClient:
             adapters_id,
             adapters_seen,
             adapters_seen_id,
+            gpu,
         )
 
     def served(self, version: int, stats: dict, start_id: str) -> dict:
@@ -286,10 +289,12 @@ class EngineContainer:
         versions: Path,
         reload: Callable[[], None],
         adapter_stage: AdapterStage | None = None,
+        gpu: str | None = None,
     ):
         self.engine, self.control, self.versions = engine, control, versions
         self.reload = reload
         self.adapter_stage = adapter_stage
+        self.gpu = gpu
         self.head = engine.version
         self.publication: dict | None = None
         self.start_id: str | None = None
@@ -339,6 +344,7 @@ class EngineContainer:
                     *self.applied,
                     adapters_seq=self.adapters_seq,
                     adapters_id=self.adapters_id,
+                    gpu=self.gpu,
                 )
             )
             self._record_reply(reply)
@@ -369,6 +375,7 @@ class EngineContainer:
                     adapters_id=adapters_id,
                     adapters_seen=seen_seq,
                     adapters_seen_id=seen_id,
+                    gpu=self.gpu,
                 )
             )
             with self.newer:
