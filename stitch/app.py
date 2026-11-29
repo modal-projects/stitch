@@ -214,9 +214,13 @@ class Control:
 
         @web.post("/start")
         def start(body: dict) -> dict:
+            try:
+                reply = service.start(int(body["version"]), body.get("publication"))
+            except Refused as error:
+                raise HTTPException(409, str(error)) from None
             return {
                 "inference_url": self.pool.get_url(),
-                **service.start(int(body["version"]), body.get("publication")),
+                **reply,
             }
 
         @web.post("/versions")

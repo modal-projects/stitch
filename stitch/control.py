@@ -241,18 +241,72 @@ class ControlService:
             self.condition.notify_all()
 
     def start(self, version: int, publication: dict | None = None) -> dict:
-        """Starts or resumes the run at `version`, retiring any engine ahead of it."""
+        """Starts or resumes the run at `version`, retiring any engine ahead of it.
+
+        For `kind="adapters"` pools, `/start` is idempotent on matching `(version, mode)`
+        and refuses any attempt to switch `kind`, `mode`, or `version` once started.
+        """
+        incoming_kind = (
+            publication.get("kind") if isinstance(publication, dict) else None
+        )
+        incoming_mode: str | None = None
+        if incoming_kind == "adapters":
+            incoming_mode = publication.get("mode", "snapshot")
+            if incoming_mode not in ADAPTER_MODES:
+                raise Refused(
+                    f"adapter mode {incoming_mode!r} is not one of {ADAPTER_MODES}"
+                )
         with self.condition:
+            active_adapters = self.adapters_mode is not None or (
+                isinstance(self.publication, dict)
+                and self.publication.get("kind") == "adapters"
+            )
+            if self.start_id is not None and (
+                active_adapters or incoming_kind == "adapters"
+            ):
+                if active_adapters and incoming_kind == "adapters":
+                    active_mode = self.adapters_mode or (
+                        self.publication.get("mode", "snapshot")
+                        if isinstance(self.publication, dict)
+                        else None
+                    )
+                    if incoming_mode != active_mode:
+                        raise Refused(
+                            f"pool is already started in adapters mode {active_mode!r} "
+                            f"at version {self.start_version}; cannot switch to mode {incoming_mode!r}"
+                        )
+                    if version != self.start_version:
+                        raise Refused(
+                            f"pool is already started in adapters mode {active_mode!r} "
+                            f"at version {self.start_version}; cannot restart at version {version}"
+                        )
+                    self.trainer_heard = time.monotonic()
+                    return {"start_id": self.start_id, **self._status()}
+                if active_adapters:
+                    active_mode = self.adapters_mode or (
+                        self.publication.get("mode", "snapshot")
+                        if isinstance(self.publication, dict)
+                        else None
+                    )
+                    raise Refused(
+                        f"pool is already started in adapters mode {active_mode!r} "
+                        f"at version {self.start_version}; cannot restart with kind {incoming_kind!r}"
+                    )
+                active_kind = (
+                    self.publication.get("kind")
+                    if isinstance(self.publication, dict)
+                    else None
+                )
+                raise Refused(
+                    f"pool is already started with kind {active_kind!r} "
+                    f"at version {self.start_version}; cannot switch to adapters mode {incoming_mode!r}"
+                )
+
             self.trainer_heard = time.monotonic()
             self.start_version, self.start_id = version, secrets.token_hex(8)
             self.publication = publication
-            if isinstance(publication, dict) and publication.get("kind") == "adapters":
-                mode = publication.get("mode", "snapshot")
-                if mode not in ADAPTER_MODES:
-                    raise Refused(
-                        f"adapter mode {mode!r} is not one of {ADAPTER_MODES}"
-                    )
-                self.adapters_mode = mode
+            if incoming_mode is not None:
+                self.adapters_mode = incoming_mode
             self._set_head(version)
             self._persist()
             for engine_id, engine in self.engines.items():
