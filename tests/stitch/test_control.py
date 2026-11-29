@@ -511,3 +511,20 @@ def test_concurrent_start_adapters_returns_single_start_id():
         t.join(timeout=2)
     assert len(start_ids) == 4
     assert len(set(start_ids)) == 1
+
+
+def test_report_load_and_serving_aggregate():
+    service = ControlService(_clocks(lease=5.0))
+    start_id = service.start(0, publication={"k": 1})["start_id"]
+    service.open("e1", 0, start_id)
+    service.open("e2", 0, start_id)
+    # Catching-up engine (not open) is excluded from serving() and load().
+    service.open("e3", -1, start_id)
+
+    assert service.serving() == 2
+    assert service.load() is None
+
+    service.report_load("e1", {"running": 10, "queued": 2, "slots": 16})
+    service.report_load("e2", {"running": 14, "queued": 0, "slots": 16})
+    service.report_load("e3", {"running": 1, "queued": 0, "slots": 16})
+    assert service.load() == {"running": 24, "queued": 2, "slots": 32}

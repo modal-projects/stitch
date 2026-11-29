@@ -59,6 +59,7 @@ class _Engine:
     busy: bool = False
     behind_since: float | None = None
     stats: dict | None = None
+    load: dict | None = None
     adapters_seq: int = 0
     adapters_id: str | None = None
     adapters_behind_since: float | None = None
@@ -233,6 +234,30 @@ class ControlService:
                 self.failed[engine_id] = version
             self.ending[engine_id] = f"failed to apply version {version}"
             self.condition.notify_all()
+
+    def report_load(self, engine_id: str, load: dict) -> None:
+        with self.condition:
+            if (engine := self.engines.get(engine_id)) is not None:
+                engine.load = load
+
+    def serving(self) -> int:
+        with self.condition:
+            return len(self._serving())
+
+    def load(self) -> dict | None:
+        """Summed running, queued, and slots across serving engines that have reported load."""
+        with self.condition:
+            loads = [
+                engine.load
+                for engine in self._serving().values()
+                if engine.load is not None
+            ]
+            if not loads:
+                return None
+            return {
+                key: sum(load[key] for load in loads)
+                for key in ("running", "queued", "slots")
+            }
 
     def leave(self, engine_id: str) -> None:
         """Removes a shutting-down engine so no barrier waits for it."""
