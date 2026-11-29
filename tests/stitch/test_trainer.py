@@ -1,7 +1,19 @@
+import json
+import os
+import time
+from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 import stitch.trainer as trainer
-from stitch.trainer import commit_adapters, commit_versions, upload_versions
+from stitch.engine import AdapterStage
+from stitch.trainer import (
+    commit_adapters,
+    commit_versions,
+    stage_adapter_dir,
+    upload_versions,
+)
 
 
 def test_commit_versions_commits_only_on_local_rank_zero(monkeypatch):
@@ -120,3 +132,155 @@ def test_commit_adapters_coalesces_and_covers_link_switches(monkeypatch, tmp_pat
     os.replace(tmp_link, link)
     commit_adapters(None, str(link), [])
     assert vol.commit.call_count == 2
+
+
+def _make_peft_source(base: Path, name: str, rank: int = 8) -> Path:
+    src = base / name
+    src.mkdir(parents=True, exist_ok=True)
+    (src / "adapter_config.json").write_text(json.dumps({"r": rank}))
+    (src / "adapter_model.safetensors").write_bytes(f"weights-{name}".encode())
+    return src
+
+
+def test_stage_adapter_dir_in_place_prunes_and_syncs_with_adapter_stage(
+    monkeypatch, tmp_path
+):
+    vol_root = tmp_path / "vol"
+    local_root = tmp_path / "local"
+    src_root = tmp_path / "src"
+
+    vol = MagicMock()
+    monkeypatch.setattr("stitch.trainer.modal.Volume.from_name", lambda name: vol)
+    monkeypatch.setattr(trainer, "_last_adapters_commit_started", 0.0)
+
+    rel1 = stage_adapter_dir(
+        vol_root,
+        "tenant_a",
+        1,
+        _make_peft_source(src_root, "v1"),
+        mode="in_place",
+        keep=2,
+        commit_volume="stitch-adapters-v2",
+    )
+    assert rel1 == "tenant_a/sampler_weights/latest"
+    assert vol.commit.call_count == 1
+    link = vol_root / rel1
+    assert link.is_symlink()
+    target1 = os.readlink(link)
+    assert target1.startswith(".v000001-")
+    assert json.loads((link / "version.json").read_text()) == {
+        "version": 1,
+        "adapter": "tenant_a",
+    }
+
+    # Verify AdapterStage.sync() consumes the staged layout directly.
+    updates: list[tuple[str, str, str]] = []
+
+    class _Engine:
+        def update_lora(self, name, path, weight_version):
+            updates.append((name, path, weight_version))
+            return {"success": True}
+
+        def unload_lora(self, name):
+            return {"success": True}
+
+    stage = AdapterStage(local_root, vol_root, lambda: None)
+    assert stage.sync(None, "in_place", _Engine()) == {}
+    assert updates == [
+        (
+            "tenant_a/sampler_weights/latest",
+            str(local_root / "tenant_a/sampler_weights" / target1),
+            "1",
+        )
+    ]
+
+    # Staging v2 and v3 with keep=2 retains only the 2 newest .v* directories.
+    time.sleep(0.02)
+    stage_adapter_dir(
+        vol_root,
+        "tenant_a",
+        2,
+        _make_peft_source(src_root, "v2"),
+        mode="in_place",
+        keep=2,
+        commit_volume="stitch-adapters-v2",
+    )
+    time.sleep(0.02)
+    rel3 = stage_adapter_dir(
+        vol_root,
+        "tenant_a",
+        3,
+        _make_peft_source(src_root, "v3"),
+        mode="in_place",
+        keep=2,
+        commit_volume="stitch-adapters-v2",
+    )
+    sw = vol_root / "tenant_a" / "sampler_weights"
+    v_dirs = sorted(
+        d.name for d in sw.iterdir() if d.is_dir() and d.name.startswith(".v")
+    )
+    assert len(v_dirs) == 2
+    assert v_dirs[0].startswith(".v000002-")
+    assert v_dirs[1].startswith(".v000003-")
+    assert os.readlink(sw / "latest") == v_dirs[1]
+    assert vol.commit.call_count == 3
+
+    # Incremental sync picks up v3 cleanly.
+    assert stage.sync([rel3], "in_place", _Engine()) == {}
+    assert updates[-1][2] == "3"
+
+
+def test_stage_adapter_dir_snapshot_and_syncs_with_adapter_stage(tmp_path):
+    vol_root = tmp_path / "vol"
+    local_root = tmp_path / "local"
+    src_root = tmp_path / "src"
+
+    rel = stage_adapter_dir(
+        vol_root,
+        "tenant_b",
+        7,
+        _make_peft_source(src_root, "s7"),
+        mode="snapshot",
+    )
+    assert rel == "tenant_b/sampler_weights/7"
+    assert json.loads((vol_root / rel / "version.json").read_text()) == {
+        "version": 7,
+        "adapter": "tenant_b",
+    }
+
+    stage = AdapterStage(local_root, vol_root, lambda: None)
+    assert stage.sync(None, "snapshot", MagicMock()) == {}
+    assert (
+        local_root / rel / "adapter_model.safetensors"
+    ).read_bytes() == b"weights-s7"
+
+    # Re-staging same snapshot version replaces cleanly.
+    rel_again = stage_adapter_dir(
+        vol_root,
+        "tenant_b",
+        7,
+        _make_peft_source(src_root, "s7_retry"),
+        mode="snapshot",
+    )
+    assert rel_again == rel
+    assert (
+        vol_root / rel / "adapter_model.safetensors"
+    ).read_bytes() == b"weights-s7_retry"
+
+
+def test_stage_adapter_dir_validates_inputs(tmp_path):
+    src = _make_peft_source(tmp_path / "src", "v1")
+
+    with pytest.raises(ValueError, match="adapter mode"):
+        stage_adapter_dir(tmp_path / "vol", "m1", 1, src, mode="bogus")
+
+    for bad_id in ("", ".", "..", "../escape", "a/b", "a\\b", ".hidden", "a\x00b"):
+        with pytest.raises(ValueError, match="invalid adapter_id"):
+            stage_adapter_dir(tmp_path / "vol", bad_id, 1, src)
+
+    with pytest.raises(ValueError, match="version"):
+        stage_adapter_dir(tmp_path / "vol", "m1", -1, src)
+    with pytest.raises(ValueError, match="keep"):
+        stage_adapter_dir(tmp_path / "vol", "m1", 1, src, keep=0)
+    with pytest.raises(FileNotFoundError, match="source_dir"):
+        stage_adapter_dir(tmp_path / "vol", "m1", 1, tmp_path / "missing")

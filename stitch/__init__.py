@@ -9,6 +9,7 @@ from stitch.client import (
 from stitch.control import Clocks
 from stitch.run import PoolConfig, Run, RunConfig, create_run, stop_run
 from stitch.sglang import GpuOverride, SGLangConfig
+from stitch.trainer import stage_adapter_dir
 
 __all__ = [
     "AdapterRejectedError",
@@ -22,5 +23,6 @@ __all__ = [
     "StitchClient",
     "StitchError",
     "create_run",
+    "stage_adapter_dir",
     "stop_run",
 ]
