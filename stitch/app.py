@@ -18,6 +18,7 @@ from stitch.control import ControlService, Failed, Refused
 from stitch.engine import AdapterStage, ControlClient, EngineContainer
 from stitch.run import RunConfig
 from stitch.sglang import SGLang
+from stitch.solver import Solver
 
 PORT = 8000
 ADAPTERS_PRIVATE_MOUNT = "/stitch-adapters"
@@ -113,6 +114,13 @@ class Control:
             on_state=lambda snapshot: store.__setitem__(config.run_id, snapshot),
         )
         self.pool = modal.Server.from_name(config.app_name, "EnginePool")
+        count = None
+        if config.pool.autoscale:
+            # A restarted service continues from the count it last set.
+            count = self.pool.autoscaler.settings().max_containers
+        self.solver = Solver(
+            config.pool.min_containers, config.pool.max_containers, count
+        )
         threading.Thread(target=self._size_pool, daemon=True).start()
 
     @modal.method()
@@ -179,6 +187,10 @@ class Control:
         self.service.fail(engine_id, version)
 
     @modal.method()
+    def report_load(self, engine_id: str, load: dict) -> None:
+        self.service.report_load(engine_id, load)
+
+    @modal.method()
     def leave(self, engine_id: str) -> None:
         self.service.leave(engine_id)
 
@@ -237,6 +249,35 @@ class Control:
             except Failed as error:
                 raise HTTPException(422, str(error)) from None
 
+        @web.post("/steps")
+        def steps(body: dict) -> dict:
+            self.solver.observe_step(
+                time.monotonic(),
+                float(body["seconds"]),
+                float(body["waited"]),
+                int(body["consumed"]),
+            )
+            return {}
+
+        @web.post("/load")
+        def load(body: dict) -> dict:
+            if "produced" in body:
+                self.solver.observe_load(
+                    time.monotonic(),
+                    int(body["produced"]),
+                    float(body.get("held") or 0.0),
+                    body.get("lifetime"),
+                )
+            if (current := service.load()) is None:
+                if service.serving() == 0:
+                    return {"capacity": 0, "running": 0, "queued": 0}
+                return {"capacity": None, "running": None, "queued": None}
+            return {
+                "capacity": current["slots"],
+                "running": current["running"],
+                "queued": current["queued"],
+            }
+
         @web.get("/status")
         def status(
             start: int | None = None,
@@ -245,7 +286,7 @@ class Control:
             publication: str | None = None,
         ) -> dict:
             try:
-                return service.status(
+                reply = service.status(
                     start,
                     start_id,
                     head,
@@ -253,17 +294,35 @@ class Control:
                 )
             except Refused as error:
                 raise HTTPException(409, str(error)) from None
+            if self.solver.decision is not None:
+                reply["solver"] = self.solver.decision._asdict()
+            return reply
 
         return web
 
     def _size_pool(self) -> None:
-        """Drops min_containers to 0 while the run is idle and restores it on activity."""
-        asked: int | None = None
+        """Keeps the run's engine count, or auto mode's, dropping min_containers to 0 while idle."""
+        asked: dict[str, int] = {}
+        solved = -math.inf
         while True:
-            target = 0 if self.service.is_idle() else config.pool.min_containers
-            if target != asked:
-                self.pool.autoscaler.update(min_containers=target)
-                asked = target
+            away = self.service.is_idle()
+            now = time.monotonic()
+            if now - solved >= 60:
+                self.solver.decide(now, self.service.serving(), self.service.load())
+                solved = now
+            if (count := self.solver.count) is None:
+                settings = {"min_containers": 0 if away else config.pool.min_containers}
+            else:
+                settings = {
+                    "min_containers": 0 if away else count,
+                    "max_containers": count,
+                }
+            changed = {
+                key: value for key, value in settings.items() if asked.get(key) != value
+            }
+            if changed:
+                self.pool.autoscaler.update(**changed)
+                asked |= changed
             time.sleep(config.clocks.wait)
 
 
@@ -362,7 +421,10 @@ def _node(cls):
     port=PORT,
     startup_timeout=config.pool.startup_timeout,
     min_containers=config.pool.min_containers,
-    max_containers=config.pool.max_containers,
+    # Auto mode starts at its minimum, and the control service adjusts the count from there.
+    max_containers=config.pool.min_containers
+    if config.pool.autoscale
+    else config.pool.max_containers,
     buffer_containers=config.pool.buffer_containers,
     target_concurrency=config.pool.target_concurrency,
     scaledown_window=config.pool.scaledown_window,

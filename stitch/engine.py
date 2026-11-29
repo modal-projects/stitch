@@ -44,6 +44,9 @@ class Engine(Protocol):
 
     def unload_lora(self, lora_name: str) -> dict: ...
 
+    def load(self) -> dict:
+        """Requests running and queued across ranks, and slots."""
+
     def busy(self) -> bool:
         """Whether the engine currently has running or queued inference requests."""
 
@@ -246,6 +249,10 @@ class ControlClient:
     def fail(self, version: int) -> None:
         self._call(self.service.fail, version)
 
+    def report_load(self, load: dict) -> None:
+        # Not awaited: the next report follows in 15 s.
+        self.service.report_load.spawn(self.engine_id, load)
+
     def leave(self) -> None:
         # Not waited on: a shutting-down container does not wait on the control service.
         self.service.leave.spawn(self.engine_id)
@@ -307,6 +314,16 @@ class EngineContainer:
             threading.Thread(
                 target=self._run_or_exit, args=(loop,), daemon=True
             ).start()
+        threading.Thread(target=self.report, daemon=True).start()
+
+    def report(self) -> None:
+        """Reports SGLang's current running/queued/slots load to Control every 15 s."""
+        while not self.exiting:
+            try:
+                self.control.report_load(self.engine.load())
+            except Exception:
+                logger.warning("could not report this engine's load", exc_info=True)
+            time.sleep(15)
 
     def exit(self) -> None:
         self.exiting = True

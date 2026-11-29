@@ -263,3 +263,20 @@ def test_next_uses_adapters_seen_so_listen_does_not_requeue_hints():
     service.adapters_synced("e1", 1, aid, start_id)
     t.join(timeout=2.0)
     assert len(results) == 1 and results[0]["seq"] == 1
+
+
+def test_report_load_and_serving_aggregate():
+    service = ControlService(_clocks(lease=5.0))
+    start_id = service.start(0, publication={"k": 1})["start_id"]
+    service.open("e1", 0, start_id)
+    service.open("e2", 0, start_id)
+    # Catching-up engine (not open) is excluded from serving() and load().
+    service.open("e3", -1, start_id)
+
+    assert service.serving() == 2
+    assert service.load() is None
+
+    service.report_load("e1", {"running": 10, "queued": 2, "slots": 16})
+    service.report_load("e2", {"running": 14, "queued": 0, "slots": 16})
+    service.report_load("e3", {"running": 1, "queued": 0, "slots": 16})
+    assert service.load() == {"running": 24, "queued": 2, "slots": 32}

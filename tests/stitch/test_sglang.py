@@ -110,6 +110,32 @@ def test_sglang_busy_reads_loads(monkeypatch):
     assert engine.busy() is True
 
 
+def test_sglang_load_sums_ranks(monkeypatch):
+    monkeypatch.setattr("autoinference_utils.endpoint.SGLangEndpoint", MagicMock())
+    engine = SGLang("/ckpt", -1, 8000, SGLangConfig(server_args={}), 60, "e1")
+    monkeypatch.setattr(
+        engine,
+        "_get",
+        lambda path: json.dumps(
+            {
+                "loads": [
+                    {
+                        "num_running_reqs": 6,
+                        "num_waiting_reqs": 1,
+                        "max_running_requests": 8,
+                    },
+                    {
+                        "num_running_reqs": 7,
+                        "num_waiting_reqs": 3,
+                        "max_running_requests": 8,
+                    },
+                ]
+            }
+        ),
+    )
+    assert engine.load() == {"running": 13, "queued": 4, "slots": 16}
+
+
 def test_sglang_sync_lora_posts_update_lora_adapter(monkeypatch, tmp_path):
     monkeypatch.setattr("autoinference_utils.endpoint.SGLangEndpoint", MagicMock())
     engine = SGLang(

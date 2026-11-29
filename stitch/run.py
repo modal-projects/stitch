@@ -34,6 +34,7 @@ class PoolConfig:
     routing_region: str = "us-east"
     compute_region: str | list[str] | None = None
     experimental_options: dict[str, str | bool | int] = field(default_factory=dict)
+    autoscale: bool = False
 
 
 @dataclass(frozen=True)
