@@ -387,13 +387,18 @@ class EngineContainer:
             if self.head > self.engine.version:
                 version, stats = self._catch_up()
                 _raise_on_exit(self.control.served(version, stats, self.applied[1]))
-            if self._needs_adapter_sync():
-                seq, aid, errors = self._sync_adapters()
+            with self.newer:
+                needs_adapters = self._needs_adapter_sync()
+            if needs_adapters:
+                seq, aid, errors = self._sync_adapters(commit=False)
                 _raise_on_exit(
                     self.control.adapters_synced(
                         seq, aid, self.applied[1], errors=errors or None
                     )
                 )
+                with self.newer:
+                    self.adapters_id = aid
+                    self.adapters_seq = seq
 
     def _record_reply(self, reply: dict) -> None:
         self.start_id = reply.get("start_id") or self.start_id
@@ -423,7 +428,7 @@ class EngineContainer:
             or self.adapters_seq < self.target_adapters_seq
         )
 
-    def _sync_adapters(self) -> tuple[int, str, dict[str, str]]:
+    def _sync_adapters(self, *, commit: bool = True) -> tuple[int, str, dict[str, str]]:
         with self.newer:
             target_seq = self.target_adapters_seq
             target_id = self.target_adapters_id
@@ -434,8 +439,10 @@ class EngineContainer:
         errors: dict[str, str] = {}
         if self.adapter_stage is not None:
             errors = self.adapter_stage.sync(hints, mode, self.engine)
-        self.adapters_id = target_id
-        self.adapters_seq = target_seq
+        if commit:
+            with self.newer:
+                self.adapters_id = target_id
+                self.adapters_seq = target_seq
         return target_seq, target_id, errors
 
     def _run_or_exit(self, loop: Callable[[], None]) -> None:

@@ -11,6 +11,15 @@ ADAPTER_MODES = ("snapshot", "in_place")
 _MAX_ADAPTER_HINTS = 1024
 
 
+def _adapter_path_matches(hint_path: str, err_path: str) -> bool:
+    """Whether an engine-reported relative adapter error key matches a published hint path."""
+    hint = hint_path.strip("/")
+    err = err_path.strip("/")
+    if not err:
+        return False
+    return hint == err or hint.endswith(f"/{err}")
+
+
 @dataclass(frozen=True)
 class Clocks:
     """Static per run, in seconds."""
@@ -191,12 +200,29 @@ class ControlService:
             version = -1 if engine is None else engine.version
             if reason := self._exit_reason(engine_id, version, start_id):
                 return self._end(engine_id, reason)
+            prev_seq = (
+                engine.adapters_seq
+                if engine is not None and engine.adapters_id == adapters_id
+                else 0
+            )
             engine = self._heard(
                 engine_id, version, adapters_seq=seq, adapters_id=adapters_id
             )
-            if errors and adapters_id == self.adapters_id:
-                summary = "; ".join(f"{path}: {msg}" for path, msg in errors.items())
-                self._adapter_errors.setdefault(seq, {})[engine_id] = summary
+            if errors and adapters_id == self.adapters_id and seq > 0:
+                window = [
+                    (h_seq, h_path)
+                    for h_seq, h_path in self._adapter_hints
+                    if prev_seq < h_seq <= seq
+                ]
+                for err_path, msg in errors.items():
+                    entry = f"{err_path}: {msg}"
+                    for h_seq, h_path in window:
+                        if _adapter_path_matches(h_path, err_path):
+                            by_engine = self._adapter_errors.setdefault(h_seq, {})
+                            existing = by_engine.get(engine_id)
+                            by_engine[engine_id] = (
+                                entry if existing is None else f"{existing}; {entry}"
+                            )
             self.condition.notify_all()
             return {}
 
@@ -364,6 +390,9 @@ class ControlService:
             self._adapter_hints.append((seq, path))
             if len(self._adapter_hints) > _MAX_ADAPTER_HINTS:
                 self._adapter_hints = self._adapter_hints[-_MAX_ADAPTER_HINTS:]
+                oldest = self._adapter_hints[0][0]
+                for stale_seq in [s for s in self._adapter_errors if s < oldest]:
+                    del self._adapter_errors[stale_seq]
             now = time.monotonic()
             for engine in self.engines.values():
                 if (
@@ -553,12 +582,14 @@ class ControlService:
             engine.behind_since = now
         if adapters_id is not None and adapters_seq is not None:
             if engine.adapters_id != adapters_id:
+                advanced = adapters_id == self.adapters_id
                 engine.adapters_id, engine.adapters_seq = adapters_id, adapters_seq
             else:
+                advanced = adapters_seq > engine.adapters_seq
                 engine.adapters_seq = max(engine.adapters_seq, adapters_seq)
             if not self._adapters_behind(engine.adapters_seq, engine.adapters_id):
                 engine.adapters_behind_since = None
-            elif engine.adapters_behind_since is None:
+            elif engine.adapters_behind_since is None or advanced:
                 engine.adapters_behind_since = now
         return engine
 

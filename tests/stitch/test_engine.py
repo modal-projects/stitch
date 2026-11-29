@@ -252,3 +252,54 @@ def test_adapter_stage_in_place_sync_replace_delete_and_fault_isolation(tmp_path
     )
     with pytest.raises(SGLangError, match="CUDA error"):
         stage.sync([str(local_root / "m2/sampler_weights/latest")], "in_place", engine)
+
+
+def test_follow_commits_adapters_seq_only_after_adapters_synced_returns(tmp_path):
+    engine = _FakeEngine()
+    observed_in_rpc: list[tuple[int, str | None]] = []
+
+    class _CheckingControl(_FakeControl):
+        def adapters_synced(
+            self,
+            seq: int,
+            adapters_id: str,
+            start_id: str | None,
+            errors: dict[str, str] | None = None,
+        ) -> dict:
+            observed_in_rpc.append((container.adapters_seq, container.adapters_id))
+            super().adapters_synced(seq, adapters_id, start_id, errors=errors)
+            # Stop follow() cleanly after verifying the commit happens after adapters_synced returns.
+            if seq == 2:
+                return {"exit": "done"}
+            return {}
+
+    control = _CheckingControl([])
+    container = EngineContainer(engine, control, tmp_path, lambda: None)
+    container.applied = (-1, "s1")
+    container.head = -1
+    container.adapters_mode = "in_place"
+    container.adapters_id = "aid1"
+    container.adapters_seq = 0
+    container.target_adapters_id = "aid1"
+    container.target_adapters_seq = 1
+    container._pending_hints = ["/adapters/m1/sampler_weights/latest"]
+
+    # Run two iterations of follow(): seq=1 commits after adapters_synced, then seq=2 exits.
+    orig = control.adapters_synced
+
+    def _on_synced(seq, aid, sid, errors=None):
+        reply = orig(seq, aid, sid, errors=errors)
+        if seq == 1:
+            with container.newer:
+                container.target_adapters_seq = 2
+                container._pending_hints = ["/adapters/m2/sampler_weights/latest"]
+                container.newer.notify_all()
+        return reply
+
+    control.adapters_synced = _on_synced
+
+    with pytest.raises(RuntimeError, match="done"):
+        container.follow()
+
+    # While seq=1 RPC was in flight, container still exposed seq=0; while seq=2 RPC was in flight, seq=1.
+    assert observed_in_rpc == [(0, "aid1"), (1, "aid1")]

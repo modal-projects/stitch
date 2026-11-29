@@ -399,3 +399,132 @@ def test_concurrent_start_adapters_returns_single_start_id():
         t.join(timeout=2)
     assert len(start_ids) == 4
     assert len(set(start_ids)) == 1
+
+
+def test_concurrent_multi_trainer_publish_adapters_isolates_coalesced_errors():
+    service = ControlService(_clocks(lease=2.0, patience=2.0))
+    service.started = time.monotonic() - 3.0
+    sid = service.start(-1, {"kind": "adapters", "mode": "in_place"})["start_id"]
+    aid = service.open("e1", -1, None)["adapters_id"]
+    assert service.open("e1", -1, sid, adapters_seq=0, adapters_id=aid)["open"] is True
+
+    # Trainer A publishes a bad adapter (seq=1) and Trainer B publishes a healthy adapter (seq=2)
+    # concurrently before e1 polls next(), so e1 coalesces both into a single sync up to seq=2.
+    outcomes: dict[str, object] = {}
+
+    def pub(name: str, path: str):
+        try:
+            outcomes[name] = service.publish_adapter(path, "in_place", False, -1, sid)
+        except Exception as exc:
+            outcomes[name] = exc
+
+    ta = threading.Thread(
+        target=pub, args=("a", "/adapters/r1/bad_a/sampler_weights/latest")
+    )
+    tb = threading.Thread(
+        target=pub, args=("b", "/adapters/r1/good_b/sampler_weights/latest")
+    )
+    ta.start()
+    while service.adapters_seq < 1:
+        time.sleep(0.005)
+    tb.start()
+    while service.adapters_seq < 2:
+        time.sleep(0.005)
+
+    nxt = service.next("e1", -1, -1, sid, adapters_seq=0, adapters_id=aid)
+    assert nxt["adapters_seq"] == 2
+    assert nxt["adapter_hints"] == [
+        "/adapters/r1/bad_a/sampler_weights/latest",
+        "/adapters/r1/good_b/sampler_weights/latest",
+    ]
+    assert (
+        service.adapters_synced(
+            "e1",
+            2,
+            aid,
+            sid,
+            errors={"bad_a/sampler_weights/latest": "rank too large"},
+        )
+        == {}
+    )
+    ta.join(timeout=2)
+    tb.join(timeout=2)
+    assert isinstance(outcomes["a"], Failed)
+    assert "bad_a" in str(outcomes["a"])
+    assert isinstance(outcomes["b"], dict)
+    assert outcomes["b"]["seq"] == 2 and outcomes["b"]["engines"] == 1
+
+    # When two concurrent adapters both fail in one coalesced batch, each trainer gets only its own error.
+    outcomes.clear()
+    tc = threading.Thread(
+        target=pub, args=("c", "/adapters/r1/bad_c/sampler_weights/latest")
+    )
+    td = threading.Thread(
+        target=pub, args=("d", "/adapters/r1/bad_d/sampler_weights/latest")
+    )
+    tc.start()
+    while service.adapters_seq < 3:
+        time.sleep(0.005)
+    td.start()
+    while service.adapters_seq < 4:
+        time.sleep(0.005)
+
+    nxt2 = service.next("e1", -1, -1, sid, adapters_seq=2, adapters_id=aid)
+    assert nxt2["adapters_seq"] == 4
+    service.adapters_synced(
+        "e1",
+        4,
+        aid,
+        sid,
+        errors={
+            "bad_c/sampler_weights/latest": "bad c",
+            "bad_d/sampler_weights/latest": "bad d",
+        },
+    )
+    tc.join(timeout=2)
+    td.join(timeout=2)
+    assert isinstance(outcomes["c"], Failed)
+    assert "bad c" in str(outcomes["c"]) and "bad d" not in str(outcomes["c"])
+    assert isinstance(outcomes["d"], Failed)
+    assert "bad d" in str(outcomes["d"]) and "bad c" not in str(outcomes["d"])
+
+
+def test_continuous_multi_trainer_adapter_progress_resets_patience():
+    service = ControlService(_clocks(lease=2.0, patience=0.12))
+    service.started = time.monotonic() - 3.0
+    sid = service.start(-1, {"kind": "adapters", "mode": "in_place"})["start_id"]
+    aid = service.open("e1", -1, None)["adapters_id"]
+    assert service.open("e1", -1, sid, adapters_seq=0, adapters_id=aid)["open"] is True
+
+    threads = []
+    for idx in range(1, 3):
+        t = threading.Thread(
+            target=service.publish_adapter,
+            args=(f"/adapters/m{idx}/sampler_weights/latest", "in_place", False, -1, sid),
+        )
+        t.start()
+        threads.append(t)
+    while service.adapters_seq < 2:
+        time.sleep(0.005)
+
+    # Engine stays behind head (seq=1 < 2, then seq=2 < 3) for longer than patience total,
+    # but keeps making forward progress on adapters_seq so it must not be evicted.
+    time.sleep(0.07)
+    assert service.adapters_synced("e1", 1, aid, sid) == {}
+    t3 = threading.Thread(
+        target=service.publish_adapter,
+        args=("/adapters/m3/sampler_weights/latest", "in_place", False, -1, sid),
+    )
+    t3.start()
+    threads.append(t3)
+    while service.adapters_seq < 3:
+        time.sleep(0.005)
+    time.sleep(0.07)
+    assert service.adapters_synced("e1", 2, aid, sid) == {}
+    assert service.status()["serving"] == {-1: 1}
+
+    # Now stall e1 without advancing past seq=2: once patience elapses, barrier sweeps/evicts e1 and unblocks.
+    for t in threads:
+        t.join(timeout=2)
+        assert not t.is_alive()
+    assert "exit" in service.next("e1", -1, -1, sid, adapters_seq=2, adapters_id=aid)
