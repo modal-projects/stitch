@@ -392,3 +392,122 @@ def test_continuous_multi_trainer_adapter_progress_resets_patience():
         t.join(timeout=2)
         assert not t.is_alive()
     assert "exit" in service.next("e1", -1, -1, sid, adapters_seq=2, adapters_id=aid)
+
+
+@pytest.mark.parametrize("mode", ["in_place", "snapshot"])
+def test_start_adapters_idempotent_returns_same_start_id(mode):
+    persisted: list[dict] = []
+    service = ControlService(_clocks(lease=2.0), on_state=persisted.append)
+    first = service.start(-1, {"kind": "adapters", "mode": mode})
+    sid = first["start_id"]
+    assert first["head"] == -1
+    assert first["adapters_mode"] == mode
+    assert len(persisted) == 1
+
+    # Engine opens under the initial start_id.
+    r0 = service.open("e1", -1, None)
+    aid = r0["adapters_id"]
+    assert service.open("e1", -1, sid, adapters_seq=0, adapters_id=aid)["open"] is True
+
+    # Repeat /start with matching (version, mode) is idempotent and preserves open engines.
+    second = service.start(-1, {"kind": "adapters", "mode": mode})
+    assert second["start_id"] == sid
+    assert second["head"] == -1
+    assert second["adapters_mode"] == mode
+    assert second["serving"] == {-1: 1}
+    assert len(persisted) == 1
+    assert "exit" not in service.next("e1", -1, -1, sid, adapters_seq=0, adapters_id=aid)
+
+    # Omitting mode defaults to "snapshot" and matches an active snapshot pool.
+    if mode == "snapshot":
+        third = service.start(-1, {"kind": "adapters"})
+        assert third["start_id"] == sid
+
+
+def test_start_adapters_refuses_mode_kind_version_mismatch_and_invalid_mode():
+    # Invalid adapter mode on a fresh pool must fail without mutating start state.
+    fresh = ControlService(_clocks(lease=2.0))
+    with pytest.raises(Refused, match="not one of"):
+        fresh.start(-1, {"kind": "adapters", "mode": "bogus"})
+    assert fresh.start_id is None
+    assert fresh.adapters_mode is None
+
+    # Active in_place adapters pool rejects snapshot, version change, and non-adapters kinds.
+    sid = fresh.start(-1, {"kind": "adapters", "mode": "in_place"})["start_id"]
+    with pytest.raises(Refused, match="in_place.*snapshot"):
+        fresh.start(-1, {"kind": "adapters", "mode": "snapshot"})
+    with pytest.raises(Refused, match="in_place.*snapshot"):
+        fresh.start(-1, {"kind": "adapters"})
+    with pytest.raises(Refused, match="version -1.*version 0"):
+        fresh.start(0, {"kind": "adapters", "mode": "in_place"})
+    with pytest.raises(Refused, match="in_place.*'lora'"):
+        fresh.start(0, {"kind": "lora", "lora_name": "m", "path": "v0"})
+    with pytest.raises(Refused, match="in_place.*None"):
+        fresh.start(0, {"manifest": "m0"})
+    with pytest.raises(Refused, match="in_place.*None"):
+        fresh.start(-1, None)
+    assert fresh.start_id == sid
+
+    # Active snapshot pool rejects in_place.
+    snap = ControlService(_clocks(lease=2.0))
+    snap.start(-1, {"kind": "adapters", "mode": "snapshot"})
+    with pytest.raises(Refused, match="snapshot.*in_place"):
+        snap.start(-1, {"kind": "adapters", "mode": "in_place"})
+
+    # Active non-adapters pool rejects switching to adapters, while still supporting resume.
+    lora_run = ControlService(_clocks(lease=2.0))
+    sid_lora = lora_run.start(0, {"kind": "lora", "lora_name": "m", "path": "v0"})[
+        "start_id"
+    ]
+    with pytest.raises(Refused, match="'lora'.*adapters mode 'in_place'"):
+        lora_run.start(-1, {"kind": "adapters", "mode": "in_place"})
+    resumed_sid = lora_run.start(0, {"kind": "lora", "lora_name": "m", "path": "v0"})[
+        "start_id"
+    ]
+    assert resumed_sid != sid_lora
+
+
+def test_start_adapters_idempotency_and_conflicts_survive_control_restart():
+    saved: dict = {}
+    service = ControlService(_clocks(lease=2.0), on_state=saved.update)
+    sid = service.start(-1, {"kind": "adapters", "mode": "in_place"})["start_id"]
+    assert saved == {
+        "start_version": -1,
+        "start_id": sid,
+        "head": -1,
+        "publication": {"kind": "adapters", "mode": "in_place"},
+        "adapters_mode": "in_place",
+    }
+
+    restarted = ControlService(_clocks(lease=2.0), state=dict(saved))
+    repeated = restarted.start(-1, {"kind": "adapters", "mode": "in_place"})
+    assert repeated["start_id"] == sid
+    assert repeated["adapters_mode"] == "in_place"
+
+    with pytest.raises(Refused, match="in_place.*snapshot"):
+        restarted.start(-1, {"kind": "adapters", "mode": "snapshot"})
+    with pytest.raises(Refused, match="version -1.*version 0"):
+        restarted.start(0, {"kind": "adapters", "mode": "in_place"})
+    with pytest.raises(Refused, match="in_place.*'lora'"):
+        restarted.start(0, {"kind": "lora", "lora_name": "m", "path": "v0"})
+
+
+def test_concurrent_start_adapters_returns_single_start_id():
+    service = ControlService(_clocks(lease=2.0))
+    barrier = threading.Barrier(4)
+    start_ids: list[str] = []
+    lock = threading.Lock()
+
+    def caller():
+        barrier.wait()
+        reply = service.start(-1, {"kind": "adapters", "mode": "in_place"})
+        with lock:
+            start_ids.append(reply["start_id"])
+
+    threads = [threading.Thread(target=caller) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=2)
+    assert len(start_ids) == 4
+    assert len(set(start_ids)) == 1
