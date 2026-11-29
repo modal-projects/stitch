@@ -11,6 +11,7 @@ from pathlib import Path
 
 import modal
 
+from stitch.client import StitchClient
 from stitch.control import Clocks
 from stitch.sglang import GpuOverride, SGLangConfig, _merge_server_args
 
@@ -198,27 +199,133 @@ class Run:
     url: str
     app_name: str
 
-    def status(self) -> dict:
-        """The head, how many engines serve each version, and how many are catching up."""
-        return modal.Cls.from_name(self.app_name, "Control")().status.remote()
+    def client(self, **kwargs) -> StitchClient:
+        """Returns a `StitchClient` bound to this run's Control API URL."""
+        return StitchClient(self.url, **kwargs)
 
-    def stop(self) -> None:
+    def info(self) -> dict:
+        """Returns pool endpoints (e.g. `inference_url`)."""
+        return self.client().info()
+
+    def status(
+        self,
+        *,
+        start: int | None = None,
+        start_id: str | None = None,
+        head: int | None = None,
+        publication: dict | None = None,
+    ) -> dict:
+        """The head, how many engines serve each version, per-engine status, and GPUs."""
+        if (
+            start is None
+            and start_id is None
+            and head is None
+            and publication is None
+        ):
+            return modal.Cls.from_name(self.app_name, "Control")().status.remote()
+        return self.client().status(
+            start=start, start_id=start_id, head=head, publication=publication
+        )
+
+    def start(
+        self,
+        version: int = 0,
+        *,
+        kind: str = "gpu_delta",
+        mode: str | None = None,
+        **extra,
+    ) -> dict:
+        """Starts or resumes the run via the Control API."""
+        return self.client().start(version, kind=kind, mode=mode, **extra)
+
+    def publish_version(
+        self,
+        version: int,
+        *,
+        start: int,
+        start_id: str,
+        publication: dict | None = None,
+        base_version: int | None = None,
+    ) -> dict:
+        """Publishes a full-weight delta or single-LoRA version and waits for the barrier."""
+        return self.client().publish_version(
+            version,
+            start=start,
+            start_id=start_id,
+            publication=publication,
+            base_version=base_version,
+        )
+
+    def publish_adapter(
+        self,
+        path: str,
+        *,
+        mode: str,
+        start: int = -1,
+        start_id: str,
+        withdrawn: bool = False,
+    ) -> dict:
+        """Publishes or withdraws one multi-LoRA adapter and waits for the barrier."""
+        return self.client().publish_adapter(
+            path,
+            mode=mode,
+            start=start,
+            start_id=start_id,
+            withdrawn=withdrawn,
+        )
+
+    def withdraw_adapter(
+        self,
+        path: str,
+        *,
+        mode: str,
+        start: int = -1,
+        start_id: str,
+    ) -> dict:
+        """Withdraws (unloads) one multi-LoRA adapter across serving engines."""
+        return self.client().withdraw_adapter(
+            path, mode=mode, start=start, start_id=start_id
+        )
+
+    def stop(
+        self,
+        *,
+        clear_state: bool = True,
+        environment: str | None = None,
+    ) -> None:
         """Stops the run's app; a run already stopped stays stopped."""
+        stop_run(
+            self.app_name.removeprefix("stitch-"),
+            clear_state=clear_state,
+            environment=environment,
+        )
+
+
+def stop_run(
+    run_id: str,
+    *,
+    clear_state: bool = True,
+    environment: str | None = None,
+) -> None:
+    """Stops the Modal app `stitch-<run_id>` and optionally clears persisted control state."""
+    app_name = f"stitch-{run_id}"
+    try:
+        app = modal.App.lookup(app_name, environment_name=environment)
+        app.stop()
+    except modal.exception.NotFoundError:
+        pass
+    if clear_state:
         try:
-            app = modal.App.lookup(self.app_name)
-        except modal.exception.NotFoundError:
-            app = None
-        if app is not None:
-            app.stop()
-        # Clean up persisted control state for this run if present.
-        try:
-            store = modal.Dict.from_name("stitch-control-state")
-            store.pop(self.app_name.removeprefix("stitch-"), None)
-        except modal.exception.NotFoundError:
+            store = modal.Dict.from_name(
+                "stitch-control-state",
+                environment_name=environment,
+            )
+            store.pop(run_id, None)
+        except (KeyError, modal.exception.NotFoundError):
             pass
         except modal.exception.Error as error:
             warnings.warn(
-                f"could not remove stitch-control-state entry for {self.app_name}: {error}",
+                f"could not remove stitch-control-state entry for {app_name}: {error}",
                 stacklevel=2,
             )
 

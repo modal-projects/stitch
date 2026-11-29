@@ -1,10 +1,12 @@
 import hashlib
 import json
 import re
+from unittest.mock import MagicMock
 
+import modal
 import pytest
 
-from stitch import GpuOverride
+from stitch import GpuOverride, Run, stop_run
 from stitch.control import Clocks
 from stitch.run import PoolConfig, RunConfig, is_whole_node_gpu
 from stitch.sglang import SGLangConfig
@@ -206,3 +208,37 @@ def test_pool_config_secrets_validation_and_json_roundtrip():
 
     with pytest.raises(ValueError, match="secret name"):
         PoolConfig(gpu="B200:4", secrets=["valid", "  "])
+
+
+def test_stop_run_and_run_stop(monkeypatch):
+    stopped_apps: list[tuple[str, str | None]] = []
+    store_state = {"r1": {"head": 3}, "r2": {"head": 5}}
+
+    def fake_lookup(name, *, environment_name=None):
+        if name == "stitch-missing":
+            raise modal.exception.NotFoundError("gone")
+        app = MagicMock()
+        app.stop.side_effect = lambda: stopped_apps.append((name, environment_name))
+        return app
+
+    dict_calls: list[tuple[str, bool, str | None]] = []
+
+    def fake_dict_from_name(name, *, create_if_missing=False, environment_name=None):
+        dict_calls.append((name, create_if_missing, environment_name))
+        return store_state
+
+    monkeypatch.setattr("stitch.run.modal.App.lookup", fake_lookup)
+    monkeypatch.setattr("stitch.run.modal.Dict.from_name", fake_dict_from_name)
+
+    stop_run("r1", environment="staging")
+    assert stopped_apps == [("stitch-r1", "staging")]
+    assert "r1" not in store_state
+    assert dict_calls[-1] == ("stitch-control-state", False, "staging")
+
+    # clear_state=False stops app without touching stitch-control-state.
+    Run(url="https://example.invalid", app_name="stitch-r2").stop(clear_state=False)
+    assert stopped_apps[-1] == ("stitch-r2", None)
+    assert "r2" in store_state
+
+    # Already-stopped app is ignored cleanly.
+    stop_run("missing")
