@@ -2,6 +2,8 @@
 
 import logging
 import os
+import threading
+import time
 from collections import deque
 from pathlib import Path
 
@@ -9,6 +11,8 @@ import modal
 
 logger = logging.getLogger(__name__)
 
+_adapters_lock = threading.Lock()
+_last_adapters_commit_started = 0.0
 _uploaded_versions: deque[str] = deque()
 _DEFAULT_VERSIONS_KEEP = 8
 
@@ -44,3 +48,43 @@ def upload_versions(args, version_dir: str, rollout_engines) -> None:
                 volume.remove_file(stale, recursive=True)
             except Exception as err:
                 logger.warning("failed to prune stale version %s: %s", stale, err)
+
+
+def _latest_mtime(path: Path) -> float:
+    """Newest mtime across `path`, its children, and its parent dir (which covers symlink switches and unlinks)."""
+    newest = 0.0
+    for candidate in (path.parent, path):
+        try:
+            newest = max(newest, candidate.lstat().st_mtime)
+        except OSError:
+            pass
+    if path.is_dir():
+        for root, _, files in os.walk(path):
+            root_path = Path(root)
+            try:
+                newest = max(newest, root_path.lstat().st_mtime)
+            except OSError:
+                pass
+            for filename in files:
+                try:
+                    newest = max(newest, (root_path / filename).lstat().st_mtime)
+                except OSError:
+                    pass
+    return newest
+
+
+def commit_adapters(args, path: str, rollout_engines) -> None:
+    """Coalesced Volume v2 commit for multi-LoRA adapter exports and deletions on STITCH_ADAPTERS_VOLUME."""
+    global _last_adapters_commit_started
+    if os.environ.get("LOCAL_RANK", "0") != "0":
+        return
+    target = Path(path)
+    # Volume v2 FUSE commit covers every write on this container before commit() started; skip if an earlier
+    # finished commit already covers the files and parent-dir link switch or deletion.
+    with _adapters_lock:
+        mtime = _latest_mtime(target)
+        if mtime > 0.0 and mtime < _last_adapters_commit_started:
+            return
+        started = time.time()
+        modal.Volume.from_name(os.environ["STITCH_ADAPTERS_VOLUME"]).commit()
+        _last_adapters_commit_started = started

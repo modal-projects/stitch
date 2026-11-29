@@ -1,7 +1,7 @@
 from unittest.mock import MagicMock
 
-from stitch import trainer
-from stitch.trainer import commit_versions, upload_versions
+import stitch.trainer as trainer
+from stitch.trainer import commit_adapters, commit_versions, upload_versions
 
 
 def test_commit_versions_commits_only_on_local_rank_zero(monkeypatch):
@@ -80,3 +80,43 @@ def test_upload_versions_prunes_older_remote_dirs_beyond_keep_window(
     assert all(
         call.kwargs == {"recursive": True} for call in vol.remove_file.call_args_list
     )
+
+
+def test_commit_adapters_coalesces_and_covers_link_switches(monkeypatch, tmp_path):
+    import os
+    import time
+
+    vol = MagicMock()
+    monkeypatch.setattr("stitch.trainer.modal.Volume.from_name", lambda name: vol)
+    monkeypatch.setenv("STITCH_ADAPTERS_VOLUME", "stitch-adapters")
+    monkeypatch.setattr(trainer, "_last_adapters_commit_started", 0.0)
+
+    sw = tmp_path / "m1" / "sampler_weights"
+    d1 = sw / ".latest.c1"
+    d1.mkdir(parents=True)
+    (d1 / "version.json").write_text('{"version": 1}')
+    link = sw / "latest"
+    link.symlink_to(d1.name)
+
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    commit_adapters(None, str(link), [])
+    assert vol.commit.call_count == 0
+
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    commit_adapters(None, str(link), [])
+    assert vol.commit.call_count == 1
+
+    # Immediate repeat with no newer mtime coalesces and skips duplicate commit.
+    commit_adapters(None, str(link), [])
+    assert vol.commit.call_count == 1
+
+    # Flipping the symlink bumps parent dir mtime and triggers a fresh commit.
+    time.sleep(0.02)
+    d2 = sw / ".latest.c2"
+    d2.mkdir()
+    (d2 / "version.json").write_text('{"version": 2}')
+    tmp_link = sw / ".staging"
+    tmp_link.symlink_to(d2.name)
+    os.replace(tmp_link, link)
+    commit_adapters(None, str(link), [])
+    assert vol.commit.call_count == 2

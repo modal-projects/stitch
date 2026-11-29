@@ -193,3 +193,36 @@ def test_sglang_health_gen_env_scoped_to_lora_and_overridable(monkeypatch):
     assert (
         override.endpoint.extra_env["SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"] == "1"
     )
+
+
+def test_sglang_update_and_unload_lora(monkeypatch):
+    monkeypatch.setattr("autoinference_utils.endpoint.SGLangEndpoint", MagicMock())
+    engine = SGLang(
+        "/ckpt",
+        -1,
+        8000,
+        SGLangConfig(server_args={"--enable-lora": ""}, pause_mode="in_place"),
+        60,
+        "e-mlora",
+    )
+    posted: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        engine,
+        "_post",
+        lambda path, body, timeout=None: posted.append((path, body)) or {},
+    )
+    engine.update_lora("m1/sampler_weights/latest", "/adapters/m1/v2", "2")
+    engine.unload_lora("m1/sampler_weights/latest")
+    assert posted == [
+        (
+            "/update_lora_adapter",
+            {
+                "lora_name": "m1/sampler_weights/latest",
+                "lora_path": "/adapters/m1/v2",
+                "weight_version": "2",
+                "pause_mode": "in_place",
+                "pinned": False,
+            },
+        ),
+        ("/unload_lora_adapter", {"lora_name": "m1/sampler_weights/latest"}),
+    ]

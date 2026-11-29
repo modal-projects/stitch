@@ -1,8 +1,12 @@
+import json
+import os
+import urllib.error
 from pathlib import Path
 
 import pytest
 
-from stitch.engine import EngineContainer
+from stitch.engine import AdapterStage, EngineContainer
+from stitch.sglang import SGLangError
 
 
 class _FakeEngine:
@@ -16,6 +20,9 @@ class _FakeEngine:
         self.is_busy = is_busy
         self.fail_on = fail_on
         self.sync_calls: list[tuple[Path, dict, int]] = []
+        self.lora_updates: list[tuple[str, str, str]] = []
+        self.lora_unloads: list[str] = []
+        self.reject_lora: dict[str, Exception] = {}
 
     def start(self) -> None:
         self.started = True
@@ -33,6 +40,16 @@ class _FakeEngine:
         self.version = version
         return {"publications": 1, "apply_s": 0.01}
 
+    def update_lora(self, lora_name: str, lora_path: str, weight_version: str) -> dict:
+        if lora_name in self.reject_lora:
+            raise self.reject_lora[lora_name]
+        self.lora_updates.append((lora_name, lora_path, weight_version))
+        return {"success": True}
+
+    def unload_lora(self, lora_name: str) -> dict:
+        self.lora_unloads.append(lora_name)
+        return {"success": True}
+
     def busy(self) -> bool:
         return self.is_busy
 
@@ -44,25 +61,54 @@ class _FakeEngine:
 
 
 class _FakeControl:
-    def __init__(self, open_replies: list[dict], next_replies: list[dict] | None = None):
+    def __init__(
+        self, open_replies: list[dict], next_replies: list[dict] | None = None
+    ):
         self.open_replies = list(open_replies)
         self.next_replies = list(next_replies or [])
         self.served_calls: list[tuple[int, dict, str]] = []
+        self.adapter_synced_calls: list[tuple[int, str, str | None, dict | None]] = []
         self.failed_versions: list[int] = []
         self.next_busy_flags: list[bool] = []
+        self.next_seen: list[tuple[int, int | None, str | None]] = []
         self.left = False
 
-    def open(self, version: int, start_id: str | None) -> dict:
+    def open(
+        self,
+        version: int,
+        start_id: str | None,
+        adapters_seq: int = 0,
+        adapters_id: str | None = None,
+    ) -> dict:
         return self.open_replies.pop(0)
 
     def next(
-        self, version: int, seen: int, start_id: str | None, busy: bool = False
+        self,
+        version: int,
+        seen: int,
+        start_id: str | None,
+        busy: bool = False,
+        adapters_seq: int = 0,
+        adapters_id: str | None = None,
+        adapters_seen: int | None = None,
+        adapters_seen_id: str | None = None,
     ) -> dict:
         self.next_busy_flags.append(busy)
+        self.next_seen.append((adapters_seq, adapters_seen, adapters_seen_id))
         return self.next_replies.pop(0)
 
     def served(self, version: int, stats: dict, start_id: str) -> dict:
         self.served_calls.append((version, stats, start_id))
+        return {}
+
+    def adapters_synced(
+        self,
+        seq: int,
+        adapters_id: str,
+        start_id: str | None,
+        errors: dict[str, str] | None = None,
+    ) -> dict:
+        self.adapter_synced_calls.append((seq, adapters_id, start_id, errors))
         return {}
 
     def fail(self, version: int) -> None:
@@ -128,3 +174,81 @@ def test_listen_propagates_busy_and_wakes_follow(tmp_path):
         container.listen()
     assert control.next_busy_flags == [True, True]
     assert container.head == 1 and container.publication == pub1
+
+
+def _write_in_place_adapter(
+    vol_root: Path, model: str, commit: str, version: int
+) -> Path:
+    sw = vol_root / model / "sampler_weights"
+    d = sw / f".latest.{commit}"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "adapter_config.json").write_text('{"r": 8}')
+    (d / "version.json").write_text(json.dumps({"version": version}))
+    tmp = sw / f".staging-{commit}"
+    tmp.symlink_to(d.name)
+    os.replace(tmp, sw / "latest")
+    return sw / "latest"
+
+
+def test_adapter_stage_in_place_sync_replace_delete_and_fault_isolation(tmp_path):
+    vol_root = tmp_path / "vol"
+    local_root = tmp_path / "local"
+    reloads = []
+    stage = AdapterStage(local_root, vol_root, lambda: reloads.append(1))
+    engine = _FakeEngine()
+
+    _write_in_place_adapter(vol_root, "m1", "c1", 1)
+    _write_in_place_adapter(vol_root, "bad", "c1", 1)
+    engine.reject_lora["bad/sampler_weights/latest"] = SGLangError(
+        "rank too large", status=400
+    )
+
+    # Full scan applies healthy m1 and isolates HTTP 4xx rejection on bad without raising.
+    errors = stage.sync(None, "in_place", engine)
+    assert errors == {"bad/sampler_weights/latest": "rank too large"}
+    assert len(reloads) == 1
+    assert engine.lora_updates == [
+        (
+            "m1/sampler_weights/latest",
+            str(local_root / "m1/sampler_weights/.latest.c1"),
+            "1",
+        )
+    ]
+    assert (local_root / "m1/sampler_weights/.latest.c1").is_dir()
+
+    # Deleting an adapter that was never registered (bad) does not call unload_lora.
+    (vol_root / "bad/sampler_weights/latest").unlink()
+    assert (
+        stage.sync([str(local_root / "bad/sampler_weights/latest")], "in_place", engine)
+        == {}
+    )
+    assert engine.lora_unloads == []
+
+    # Update m1 to v2 stages new dir and removes replaced local dir c1.
+    _write_in_place_adapter(vol_root, "m1", "c2", 2)
+    errors = stage.sync(
+        [str(local_root / "m1/sampler_weights/latest")], "in_place", engine
+    )
+    assert errors == {}
+    assert (local_root / "m1/sampler_weights/.latest.c2").is_dir()
+    assert not (local_root / "m1/sampler_weights/.latest.c1").exists()
+
+    # Deleting m1 on Volume unloads it and cleans up local dir c2.
+    (vol_root / "m1/sampler_weights/latest").unlink()
+    errors = stage.sync(
+        [str(local_root / "m1/sampler_weights/latest")], "in_place", engine
+    )
+    assert errors == {}
+    assert engine.lora_unloads == ["m1/sampler_weights/latest"]
+    assert not (local_root / "m1/sampler_weights/.latest.c2").exists()
+
+    # Unreachable SGLang (URLError) or HTTP 5xx still propagates so dead/broken containers exit.
+    _write_in_place_adapter(vol_root, "m2", "c1", 1)
+    engine.reject_lora["m2/sampler_weights/latest"] = urllib.error.URLError("refused")
+    with pytest.raises(urllib.error.URLError):
+        stage.sync([str(local_root / "m2/sampler_weights/latest")], "in_place", engine)
+    engine.reject_lora["m2/sampler_weights/latest"] = SGLangError(
+        "CUDA error", status=500
+    )
+    with pytest.raises(SGLangError, match="CUDA error"):
+        stage.sync([str(local_root / "m2/sampler_weights/latest")], "in_place", engine)

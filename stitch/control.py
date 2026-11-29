@@ -1,4 +1,4 @@
-"""The run's control service: the newest version, which engines may take traffic, the barrier."""
+"""The run's control service: the newest version, multi-LoRA adapters, which engines may take traffic, and barriers."""
 
 import secrets
 import threading
@@ -6,6 +6,9 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
+
+ADAPTER_MODES = ("snapshot", "in_place")
+_MAX_ADAPTER_HINTS = 1024
 
 
 @dataclass(frozen=True)
@@ -36,7 +39,7 @@ class Refused(Exception):
 
 
 class Failed(Exception):
-    """A version every open engine failed to apply."""
+    """A version every open engine failed to apply, or an adapter rejected by serving engines."""
 
 
 @dataclass
@@ -47,6 +50,9 @@ class _Engine:
     busy: bool = False
     behind_since: float | None = None
     stats: dict | None = None
+    adapters_seq: int = 0
+    adapters_id: str | None = None
+    adapters_behind_since: float | None = None
 
 
 class ControlService:
@@ -56,45 +62,66 @@ class ControlService:
         state: dict | None = None,
         on_state: Callable[[dict], None] | None = None,
     ):
-        """The run's start and head are restored from `state` if given, else unknown until /start."""
+        """The run's start, head, and adapter mode are restored from `state` if given, else unknown until /start."""
         self.clocks = clocks
         self._on_state = on_state
         self.head: int | None = None
         self.publication: dict | None = None
         self.start_version: int | None = None
         self.start_id: str | None = None
+        self.adapters_mode: str | None = None
         if state:
             self.start_version = state.get("start_version")
             self.start_id = state.get("start_id")
             self.head = state.get("head")
             self.publication = state.get("publication")
+            self.adapters_mode = state.get("adapters_mode")
+        # Unique per Control instance so engines do a full Volume scan after a Control restart.
+        self.adapters_id: str = secrets.token_hex(8)
+        self.adapters_seq: int = 0
+        self._adapter_hints: list[tuple[int, str]] = []
+        self._adapter_errors: dict[int, dict[str, str]] = {}
         self.engines: dict[str, _Engine] = {}
         self.ending: dict[str, str] = {}
         self.failed: dict[str, int] = {}
         self.started = self.trainer_heard = time.monotonic()
         self.condition = threading.Condition()
 
-    def open(self, engine_id: str, version: int, start_id: str | None) -> dict:
-        """Returns whether the engine may take traffic at `version`, the current head, or {"exit": why}."""
+    def open(
+        self,
+        engine_id: str,
+        version: int,
+        start_id: str | None,
+        adapters_seq: int = 0,
+        adapters_id: str | None = None,
+    ) -> dict:
+        """Returns whether the engine may take traffic at `version` and adapters state, or {"exit": why}."""
         with self.condition:
             self.condition.wait_for(lambda: self.head is not None, self.clocks.wait)
             if reason := self._exit_reason(engine_id, version, start_id):
                 return self._end(engine_id, reason)
-            engine = self._heard(engine_id, version)
+            engine = self._heard(
+                engine_id, version, adapters_seq=adapters_seq, adapters_id=adapters_id
+            )
             if self.head is None:
                 return {
                     "open": False,
                     "head": version,
                     "start_id": self.start_id,
                     "publication": None,
+                    **self._adapters_reply(adapters_seq, adapters_id),
                 }
-            engine.open = version == self.head
+            adapters_ready = self.adapters_mode is None or (
+                adapters_id == self.adapters_id and adapters_seq == self.adapters_seq
+            )
+            engine.open = version == self.head and adapters_ready
             self.condition.notify_all()
             return {
                 "open": engine.open,
                 "head": self.head,
                 "start_id": self.start_id,
                 "publication": self.publication,
+                **self._adapters_reply(adapters_seq, adapters_id),
             }
 
     def next(
@@ -104,13 +131,21 @@ class ControlService:
         seen: int,
         start_id: str | None,
         busy: bool = False,
+        adapters_seq: int = 0,
+        adapters_id: str | None = None,
+        adapters_seen: int | None = None,
+        adapters_seen_id: str | None = None,
     ) -> dict:
-        """Waits until the head advances past `seen` or the wait expires, or returns {"exit": why}."""
+        """Waits until head or adapters advance past what the engine has seen, or returns {"exit": why}."""
+        seen_seq = adapters_seq if adapters_seen is None else adapters_seen
+        seen_id = adapters_id if adapters_seen_id is None else adapters_seen_id
         with self.condition:
             if reason := self._exit_reason(engine_id, version, start_id):
                 return self._end(engine_id, reason)
             # Only an engine taking traffic calls next: it is open even after a control restart.
-            engine = self._heard(engine_id, version)
+            engine = self._heard(
+                engine_id, version, adapters_seq=adapters_seq, adapters_id=adapters_id
+            )
             engine.open = True
             engine.busy = busy
             self.condition.notify_all()
@@ -118,6 +153,7 @@ class ControlService:
                 lambda: (
                     engine_id in self.ending
                     or (self.head is not None and self.head != seen)
+                    or self._adapters_behind(seen_seq, seen_id)
                 ),
                 self.clocks.wait,
             )
@@ -127,6 +163,7 @@ class ControlService:
                 "head": seen if self.head is None else self.head,
                 "start_id": self.start_id,
                 "publication": self.publication,
+                **self._adapters_reply(seen_seq, seen_id),
             }
 
     def served(self, engine_id: str, version: int, stats: dict, start_id: str) -> dict:
@@ -136,6 +173,29 @@ class ControlService:
                 return self._end(engine_id, reason)
             engine = self._heard(engine_id, version)
             engine.open, engine.stats = True, stats
+            self.condition.notify_all()
+            return {}
+
+    def adapters_synced(
+        self,
+        engine_id: str,
+        seq: int,
+        adapters_id: str,
+        start_id: str | None,
+        errors: dict[str, str] | None = None,
+    ) -> dict:
+        """Records that the engine synced adapters up to `(adapters_id, seq)`; per-adapter errors never kill the engine."""
+        with self.condition:
+            engine = self.engines.get(engine_id)
+            version = -1 if engine is None else engine.version
+            if reason := self._exit_reason(engine_id, version, start_id):
+                return self._end(engine_id, reason)
+            engine = self._heard(
+                engine_id, version, adapters_seq=seq, adapters_id=adapters_id
+            )
+            if errors and adapters_id == self.adapters_id:
+                summary = "; ".join(f"{path}: {msg}" for path, msg in errors.items())
+                self._adapter_errors.setdefault(seq, {})[engine_id] = summary
             self.condition.notify_all()
             return {}
 
@@ -161,6 +221,13 @@ class ControlService:
             self.trainer_heard = time.monotonic()
             self.start_version, self.start_id = version, secrets.token_hex(8)
             self.publication = publication
+            if isinstance(publication, dict) and publication.get("kind") == "adapters":
+                mode = publication.get("mode", "snapshot")
+                if mode not in ADAPTER_MODES:
+                    raise Refused(
+                        f"adapter mode {mode!r} is not one of {ADAPTER_MODES}"
+                    )
+                self.adapters_mode = mode
             self._set_head(version)
             self._persist()
             for engine_id, engine in self.engines.items():
@@ -191,6 +258,41 @@ class ControlService:
                 self._set_head(version)
                 self._persist()
         return self._barrier(version, start_id)
+
+    def publish_adapter(
+        self,
+        path: str,
+        mode: str,
+        withdrawn: bool,
+        start_version: int,
+        start_id: str,
+    ) -> dict:
+        """Waits until every open engine has applied the adapter change at `path` under trainer-owned `mode`."""
+        if mode not in ADAPTER_MODES:
+            raise Refused(f"adapter mode {mode!r} is not one of {ADAPTER_MODES}")
+        with self.condition:
+            self.trainer_heard = time.monotonic()
+            self._check_trainer(start_version, start_id, start_version)
+            if self.adapters_mode is None:
+                self.adapters_mode = mode
+                self._persist()
+            elif self.adapters_mode != mode:
+                raise Refused(
+                    f"adapter mode {mode!r} does not match the run's {self.adapters_mode!r}"
+                )
+            self.adapters_seq += 1
+            seq = self.adapters_seq
+            self._adapter_hints.append((seq, path))
+            if len(self._adapter_hints) > _MAX_ADAPTER_HINTS:
+                self._adapter_hints = self._adapter_hints[-_MAX_ADAPTER_HINTS:]
+            now = time.monotonic()
+            for engine in self.engines.values():
+                if (
+                    engine.adapters_id != self.adapters_id or engine.adapters_seq < seq
+                ) and engine.adapters_behind_since is None:
+                    engine.adapters_behind_since = now
+            self.condition.notify_all()
+        return self._adapters_barrier(seq, path, withdrawn, start_id)
 
     def status(
         self,
@@ -227,6 +329,10 @@ class ControlService:
             raise Refused("the call is from another start than the run's")
         if self.head is None and head is not None:
             self.publication = publication
+            if isinstance(publication, dict) and publication.get("kind") == "adapters":
+                mode = publication.get("mode", "snapshot")
+                if mode in ADAPTER_MODES:
+                    self.adapters_mode = mode
             self._set_head(head)
             changed = True
         if changed:
@@ -240,8 +346,43 @@ class ControlService:
                     "start_id": self.start_id,
                     "head": self.head,
                     "publication": self.publication,
+                    "adapters_mode": self.adapters_mode,
                 }
             )
+
+    def _adapters_behind(self, adapters_seq: int, adapters_id: str | None) -> bool:
+        if self.adapters_mode is None:
+            return False
+        return adapters_id != self.adapters_id or adapters_seq < self.adapters_seq
+
+    def _adapters_reply(self, adapters_seq: int, adapters_id: str | None) -> dict:
+        if self.adapters_mode is None:
+            return {
+                "adapters_seq": 0,
+                "adapters_id": self.adapters_id,
+                "adapters_mode": None,
+                "adapter_hints": [],
+            }
+        hints: list[str] | None
+        if adapters_id != self.adapters_id:
+            hints = None
+        elif adapters_seq >= self.adapters_seq:
+            hints = []
+        elif self._adapter_hints and adapters_seq + 1 < self._adapter_hints[0][0]:
+            hints = None
+        else:
+            # Preserve order while deduplicating repeated hints for the same path.
+            hints = list(
+                dict.fromkeys(
+                    path for seq, path in self._adapter_hints if seq > adapters_seq
+                )
+            )
+        return {
+            "adapters_seq": self.adapters_seq,
+            "adapters_id": self.adapters_id,
+            "adapters_mode": self.adapters_mode,
+            "adapter_hints": hints,
+        }
 
     def _barrier(self, version: int, start_id: str) -> dict:
         started = time.monotonic()
@@ -272,6 +413,36 @@ class ControlService:
                 },
             }
 
+    def _adapters_barrier(
+        self, seq: int, path: str, withdrawn: bool, start_id: str
+    ) -> dict:
+        started = time.monotonic()
+        with self.condition:
+            self._wait_to_know_engines()
+            while True:
+                if self.start_id != start_id:
+                    raise Refused("the call is from another start than the run's")
+                self._sweep()
+                serving = self._serving()
+                if all(
+                    engine.adapters_id == self.adapters_id
+                    and engine.adapters_seq >= seq
+                    for engine in serving.values()
+                ):
+                    break
+                self.condition.wait(0.2)
+            errors = self._adapter_errors.pop(seq, None)
+            if errors:
+                detail = "; ".join(f"{eid}: {msg}" for eid, msg in errors.items())
+                raise Failed(f"adapter {path} rejected: {detail}")
+            return {
+                "seq": seq,
+                "path": path,
+                "withdrawn": withdrawn,
+                "seconds": time.monotonic() - started,
+                "engines": len(serving),
+            }
+
     def _wait_to_know_engines(self) -> None:
         # Every open engine calls once a lease: only a service up that long knows all of them.
         while (left := self.started + self.clocks.lease - time.monotonic()) > 0:
@@ -285,7 +456,14 @@ class ControlService:
             if e.open and now - e.heard <= self.clocks.lease
         }
 
-    def _heard(self, engine_id: str, version: int) -> _Engine:
+    def _heard(
+        self,
+        engine_id: str,
+        version: int,
+        *,
+        adapters_seq: int | None = None,
+        adapters_id: str | None = None,
+    ) -> _Engine:
         now = time.monotonic()
         engine = self.engines.setdefault(engine_id, _Engine(version, now))
         # A call sent before a later one may arrive after it; an engine's version only grows.
@@ -294,6 +472,15 @@ class ControlService:
             engine.behind_since = None
         elif engine.behind_since is None:
             engine.behind_since = now
+        if adapters_id is not None and adapters_seq is not None:
+            if engine.adapters_id != adapters_id:
+                engine.adapters_id, engine.adapters_seq = adapters_id, adapters_seq
+            else:
+                engine.adapters_seq = max(engine.adapters_seq, adapters_seq)
+            if not self._adapters_behind(engine.adapters_seq, engine.adapters_id):
+                engine.adapters_behind_since = None
+            elif engine.adapters_behind_since is None:
+                engine.adapters_behind_since = now
         return engine
 
     def _set_head(self, version: int) -> None:
@@ -337,6 +524,16 @@ class ControlService:
                 )
                 engine.open = False
                 self.condition.notify_all()
+            elif (
+                engine.open
+                and engine.adapters_behind_since is not None
+                and now - engine.adapters_behind_since > self.clocks.patience
+            ):
+                self.ending[engine_id] = (
+                    f"not at adapter seq {self.adapters_seq} within {self.clocks.patience} s"
+                )
+                engine.open = False
+                self.condition.notify_all()
 
     def _status(self) -> dict:
         self._sweep()
@@ -344,4 +541,6 @@ class ControlService:
             "head": self.head,
             "serving": Counter(e.version for e in self._serving().values()),
             "catching_up": sum(not e.open for e in self.engines.values()),
+            "adapters_seq": self.adapters_seq,
+            "adapters_mode": self.adapters_mode,
         }

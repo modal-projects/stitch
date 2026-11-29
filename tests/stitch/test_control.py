@@ -19,7 +19,10 @@ def test_start_open_publish_barrier_and_stats():
 
     # Fresh engine opens after catching up to v0.
     reply = service.open("e1", -1, None)
-    assert reply == {"open": False, "head": 0, "start_id": sid, "publication": pub0}
+    assert reply["open"] is False
+    assert (
+        reply["head"] == 0 and reply["start_id"] == sid and reply["publication"] == pub0
+    )
     opened = service.open("e1", 0, sid)
     assert opened["open"] is True
     assert service.status()["serving"] == {0: 1}
@@ -140,7 +143,123 @@ def test_control_restart_restores_head_for_late_joiner():
     # Fresh ControlService after container restart immediately serves head=5 to a late joiner.
     restarted = ControlService(_clocks(lease=2.0), state=dict(saved))
     reply = restarted.open("late-joiner", -1, None)
-    assert reply == {"open": False, "head": 5, "start_id": sid, "publication": pub5}
+    assert reply["open"] is False
+    assert (
+        reply["head"] == 5 and reply["start_id"] == sid and reply["publication"] == pub5
+    )
     opened = restarted.open("late-joiner", 5, sid)
     assert opened["open"] is True
     assert restarted.status()["serving"] == {5: 1}
+
+
+def test_adapter_publish_barrier_mode_ownership_and_fault_isolation():
+    saved: dict = {}
+    service = ControlService(_clocks(lease=2.0, patience=2.0), on_state=saved.update)
+    service.started = time.monotonic() - 3.0
+    sid = service.start(-1, {"kind": "adapters", "mode": "in_place"})["start_id"]
+    assert saved["adapters_mode"] == "in_place"
+
+    # Engine must sync adapters_id before opening.
+    r0 = service.open("e1", -1, None)
+    assert r0["open"] is False and r0["adapters_mode"] == "in_place"
+    assert r0["adapter_hints"] is None
+    aid = r0["adapters_id"]
+    r1 = service.open("e1", -1, sid, adapters_seq=0, adapters_id=aid)
+    assert r1["open"] is True
+
+    # Mode mismatch from trainer is refused.
+    with pytest.raises(Refused, match="does not match"):
+        service.publish_adapter("/adapters/m1/v1", "snapshot", False, -1, sid)
+
+    # Normal publish waits until engine reports adapters_synced.
+    out = {}
+    t = threading.Thread(
+        target=lambda: out.setdefault(
+            "ok",
+            service.publish_adapter(
+                "/adapters/m1/sampler_weights/latest", "in_place", False, -1, sid
+            ),
+        )
+    )
+    t.start()
+    nxt = service.next("e1", -1, -1, sid, adapters_seq=0, adapters_id=aid)
+    assert nxt["adapters_seq"] == 1
+    assert nxt["adapter_hints"] == ["/adapters/m1/sampler_weights/latest"]
+    assert service.adapters_synced("e1", 1, aid, sid) == {}
+    t.join(timeout=2)
+    assert out["ok"]["seq"] == 1 and out["ok"]["engines"] == 1
+
+    # Bad adapter error fails ONLY that publish_adapter call; engine stays open and healthy.
+    err = {}
+
+    def bad_pub():
+        try:
+            service.publish_adapter(
+                "/adapters/bad/sampler_weights/latest", "in_place", False, -1, sid
+            )
+        except Failed as exc:
+            err["exc"] = exc
+
+    t2 = threading.Thread(target=bad_pub)
+    t2.start()
+    nxt2 = service.next("e1", -1, -1, sid, adapters_seq=1, adapters_id=aid)
+    assert nxt2["adapters_seq"] == 2
+    assert (
+        service.adapters_synced(
+            "e1", 2, aid, sid, errors={"bad/sampler_weights/latest": "rank too large"}
+        )
+        == {}
+    )
+    t2.join(timeout=2)
+    assert isinstance(err.get("exc"), Failed)
+    assert service.status()["serving"] == {-1: 1}
+
+    # Restarted Control restores adapters_mode and forces a full Volume scan (hints=None).
+    restarted = ControlService(_clocks(lease=2.0), state=dict(saved))
+    r_after = restarted.next("e1", -1, -1, sid, adapters_seq=2, adapters_id=aid)
+    assert r_after["adapters_mode"] == "in_place"
+    assert r_after["adapters_id"] != aid
+    assert r_after["adapter_hints"] is None
+
+
+def test_next_uses_adapters_seen_so_listen_does_not_requeue_hints():
+    service = ControlService(_clocks(lease=0.05))
+    start_id = service.start(-1, publication={"kind": "adapters", "mode": "in_place"})[
+        "start_id"
+    ]
+    opened = service.open("e1", -1, start_id)
+    aid = opened["adapters_id"]
+    service.open("e1", -1, start_id, adapters_seq=0, adapters_id=aid)
+
+    # Publish adapter 1 in the background (barrier waits for adapters_synced).
+    results = []
+    t = threading.Thread(
+        target=lambda: results.append(
+            service.publish_adapter("/adapters/m1", "in_place", False, -1, start_id)
+        )
+    )
+    t.start()
+    time.sleep(0.08)
+
+    # Engine sees seq=1 via next(), then calls next() again while still applying seq=1
+    # (adapters_seq=0, adapters_seen=1): Control must not replay m1's hint.
+    r1 = service.next("e1", -1, -1, start_id, adapters_seq=0, adapters_id=aid)
+    assert r1["adapters_seq"] == 1
+    assert r1["adapter_hints"] == ["/adapters/m1"]
+
+    r2 = service.next(
+        "e1",
+        -1,
+        -1,
+        start_id,
+        adapters_seq=0,
+        adapters_id=aid,
+        adapters_seen=1,
+        adapters_seen_id=aid,
+    )
+    assert r2["adapters_seq"] == 1
+    assert r2["adapter_hints"] == []
+
+    service.adapters_synced("e1", 1, aid, start_id)
+    t.join(timeout=2.0)
+    assert len(results) == 1 and results[0]["seq"] == 1

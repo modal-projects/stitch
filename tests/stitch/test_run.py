@@ -61,3 +61,30 @@ def test_compile_cache_key_changes_when_image_commands_change():
     k2 = expected_key("img:1", ["pip install b"], "B200", "/ckpt/m")
     k3 = expected_key("img:1", [], "B200", "/ckpt/m")
     assert len({k1, k2, k3}) == 3
+
+
+def test_run_config_adapters_refuses_attention_dp_and_resolves_volume():
+    cfg = _config(
+        volumes={
+            "/checkpoints": "miles-checkpoints",
+            "/versions": "gpu-delta-tests",
+            "/adapters": "stitch-adapters",
+        },
+        adapters="/adapters/r1",
+        engine=SGLangConfig(server_args={"--tp-size": "4", "--enable-lora": ""}),
+    )
+    assert cfg.adapters_volume == "stitch-adapters"
+    assert RunConfig.from_json(cfg.to_json()) == cfg
+
+    with pytest.raises(ValueError, match="attention DP"):
+        _config(
+            volumes={
+                "/checkpoints": "miles-checkpoints",
+                "/versions": "gpu-delta-tests",
+                "/adapters": "stitch-adapters",
+            },
+            adapters="/adapters/r1",
+            engine=SGLangConfig(
+                server_args={"--attn-dp-size": "4", "--enable-lora": ""}
+            ),
+        )
