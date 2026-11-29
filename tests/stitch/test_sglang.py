@@ -25,7 +25,9 @@ def test_sglang_config_dp_ranks_and_attention_dp():
         SGLangConfig(server_args={}, pause_mode="abort")
 
 
-def test_sglang_sync_delegates_to_miles_session_and_labels_only_last(monkeypatch, tmp_path):
+def test_sglang_sync_delegates_to_miles_session_and_labels_only_last(
+    monkeypatch, tmp_path
+):
     activated: list[tuple[dict, str | None, str]] = []
 
     fake_session = types.ModuleType(
@@ -37,7 +39,9 @@ def test_sglang_sync_delegates_to_miles_session_and_labels_only_last(monkeypatch
         {"manifest": "s/v2/manifest.json", "target_version": 2},
     ]
 
-    async def fake_activate(receiver, step, participants, session_id, label, timeout, pause_mode=None):
+    async def fake_activate(
+        receiver, step, participants, session_id, label, timeout, pause_mode=None
+    ):
         activated.append((step, label, pause_mode))
         return {"timings": {"pause_s": 0.015, "prepare_s": 0.4}}
 
@@ -69,13 +73,17 @@ def test_sglang_sync_delegates_to_miles_session_and_labels_only_last(monkeypatch
     monkeypatch.setattr(
         engine,
         "_post",
-        lambda path, body, timeout=None: {"participants": [{"identity": {"rank_id": 0}}]},
+        lambda path, body, timeout=None: {
+            "participants": [{"identity": {"rank_id": 0}}]
+        },
     )
 
     stats = engine.sync(Path(tmp_path), {"plan_digest": "abc"}, 2)
     assert engine.version == 2
     assert stats == {"publications": 2, "pause_s": 0.015, "prepare_s": 0.4}
-    assert [(step["target_version"], label, mode) for step, label, mode in activated] == [
+    assert [
+        (step["target_version"], label, mode) for step, label, mode in activated
+    ] == [
         (1, None, "retract"),
         (2, "2", "retract"),
     ]
@@ -100,3 +108,88 @@ def test_sglang_busy_reads_loads(monkeypatch):
         ),
     )
     assert engine.busy() is True
+
+
+def test_sglang_sync_lora_posts_update_lora_adapter(monkeypatch, tmp_path):
+    monkeypatch.setattr("autoinference_utils.endpoint.SGLangEndpoint", MagicMock())
+    engine = SGLang(
+        "/ckpt",
+        version=-1,
+        port=8000,
+        config=SGLangConfig(
+            server_args={"--enable-lora": "", "--attn-dp-size": "4"},
+            pause_mode="in_place",
+        ),
+        startup_timeout=60,
+        engine_id="eng-lora",
+    )
+    assert engine.endpoint.extra_env["SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"] == "0"
+
+    posted: list[tuple[str, dict]] = []
+
+    def fake_post(path, body, timeout=None):
+        posted.append((path, body))
+        if path == "/update_lora_adapter":
+            return {"success": True, "timings": {"prepare_s": 0.12, "switch_s": 0.02}}
+        return {"success": True}
+
+    monkeypatch.setattr(engine, "_post", fake_post)
+    stats = engine.sync(
+        Path(tmp_path),
+        {"kind": "lora", "lora_name": "miles_lora", "path": "miles_lora_tag_v3"},
+        3,
+    )
+    assert engine.version == 3
+    assert stats["kind"] == "lora"
+    assert stats["update_lora_s"] >= 0.0
+    assert stats["prepare_s"] == 0.12
+    assert stats["switch_s"] == 0.02
+    assert posted == [
+        (
+            "/update_lora_adapter",
+            {
+                "lora_name": "miles_lora",
+                "lora_path": str(Path(tmp_path) / "miles_lora_tag_v3"),
+                "weight_version": "3",
+                "pause_mode": "in_place",
+                "pinned": True,
+            },
+        ),
+        (
+            "/generate",
+            {
+                "text": ["Hello"] * 16,
+                "lora_path": "miles_lora",
+                "sampling_params": {"temperature": 1.0, "max_new_tokens": 16},
+            },
+        ),
+    ]
+    # Subsequent updates skip the one-time LoRA kernel warmup.
+    posted.clear()
+    engine.sync(
+        Path(tmp_path),
+        {"kind": "lora", "lora_name": "miles_lora", "path": "miles_lora_tag_v4"},
+        4,
+    )
+    assert [path for path, _ in posted] == ["/update_lora_adapter"]
+
+
+def test_sglang_health_gen_env_scoped_to_lora_and_overridable(monkeypatch):
+    monkeypatch.setattr("autoinference_utils.endpoint.SGLangEndpoint", MagicMock())
+    fft = SGLang("/ckpt", -1, 8000, SGLangConfig(server_args={}), 60, "e-fft")
+    assert "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION" not in fft.endpoint.extra_env
+
+    override = SGLang(
+        "/ckpt",
+        -1,
+        8000,
+        SGLangConfig(
+            server_args={"--enable-lora": ""},
+            env={"SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "1"},
+        ),
+        60,
+        "e-ovr",
+    )
+    assert (
+        override.endpoint.extra_env["SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"] == "1"
+    )

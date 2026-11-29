@@ -3,6 +3,7 @@
 import asyncio
 import json
 import secrets
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -92,10 +93,11 @@ class SGLang:
             watch=False,
         )
         # Compress replies since egress is billed per byte; config.env can override.
-        self.endpoint.extra_env = {
-            "SGLANG_ENABLE_RESPONSE_COMPRESSION": "1",
-            **config.env,
-        }
+        extra_env = {"SGLANG_ENABLE_RESPONSE_COMPRESSION": "1"}
+        if "--enable-lora" in config.server_args:
+            # Health-check generation runs a base-model request that can evict a resident LoRA slot.
+            extra_env["SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"] = "0"
+        self.endpoint.extra_env = {**extra_env, **config.env}
 
     def start(self) -> None:
         self.endpoint.start()
@@ -108,12 +110,45 @@ class SGLang:
         }
         self._post("/generate", body)
 
+    def _warm_up_lora(self, lora_name: str) -> None:
+        """Triggers lazy Triton LoRA kernel compilation once after the engine's first LoRA sync."""
+        body = {
+            "text": ["Hello"] * 16,
+            "lora_path": lora_name,
+            "sampling_params": {"temperature": 1.0, "max_new_tokens": 16},
+        }
+        self._post("/generate", body)
+
     def watch(self) -> None:
         """Ends the container if SGLang exits or fails health checks for 60 s."""
         self.endpoint.watch(failure_timeout=60)
 
     def sync(self, versions: Path, publication: dict, version: int) -> dict:
-        """Applies every gpu-delta publication from the engine's committed state to `publication`."""
+        """Applies `publication` under `versions` (LoRA adapter or gpu-delta chain) and labels `version`."""
+        if publication.get("kind") == "lora":
+            lora_path = str(versions / publication["path"])
+            first_load = self.version < 0
+            t0 = time.monotonic()
+            reply = self._post(
+                "/update_lora_adapter",
+                {
+                    "lora_name": publication["lora_name"],
+                    "lora_path": lora_path,
+                    "weight_version": str(version),
+                    "pause_mode": self.config.pause_mode,
+                    "pinned": self.config.attention_dp,
+                },
+            )
+            update_lora_s = time.monotonic() - t0
+            if first_load:
+                self._warm_up_lora(publication["lora_name"])
+            self.version = version
+            return {
+                "kind": "lora",
+                "update_lora_s": update_lora_s,
+                **(reply.get("timings") or {}),
+            }
+
         from miles.backends.training_utils.weight_update.protocols.gpu_delta.session import (
             activate_engine,
             committed_endpoint,
