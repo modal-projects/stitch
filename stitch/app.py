@@ -1,0 +1,333 @@
+"""One run's app on Modal, built from STITCH_RUN: control service and engine pool."""
+
+import dataclasses
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import modal
+
+from stitch.control import ControlService, Failed, Refused
+from stitch.engine import ControlClient, EngineContainer
+from stitch.run import RunConfig
+from stitch.sglang import SGLang
+
+PORT = 8000
+logger = logging.getLogger(__name__)
+_handler = logging.StreamHandler()
+_handler.setFormatter(
+    logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s")
+)
+logging.getLogger("stitch").addHandler(_handler)
+logging.getLogger("stitch").setLevel(logging.INFO)
+logging.getLogger("stitch").propagate = False
+
+config = RunConfig.from_json(os.environ["STITCH_RUN"])
+ENV = {"STITCH_RUN": os.environ["STITCH_RUN"]}
+# Engines only read run Volumes; read-only mounts reload without committing first.
+# The versions Volume always uses Modal VolumeFS v2 for fast batch_upload and parallel reads.
+versions_mount = config.mount_of(config.versions)
+volumes = {
+    mount: modal.Volume.from_name(
+        name, **({"version": 2} if mount == versions_mount else {})
+    ).with_mount_options(read_only=True)
+    for mount, name in config.volumes.items()
+}
+versions_volume = volumes[versions_mount]
+COMPILE_CACHE_MOUNT = "/compile-cache"
+compile_cache_volume = (
+    modal.Volume.from_name(config.compile_cache, create_if_missing=True, version=2)
+    if config.compile_cache
+    else None
+)
+engine_volumes = dict(volumes)
+if compile_cache_volume:
+    engine_volumes[COMPILE_CACHE_MOUNT] = compile_cache_volume
+
+
+def _base_image(image_ref: str) -> modal.Image:
+    """Resolve either a prebuilt Modal Image ID (`im-...`) or a container registry tag."""
+    if image_ref.startswith("im-"):
+        return modal.Image.from_id(image_ref)
+    return modal.Image.from_registry(image_ref)
+
+
+image = (
+    _base_image(config.image)
+    .run_commands(
+        *config.image_commands,
+        "python3 -m pip install --no-deps autoinference-utils==0.3.0",
+        # autoinference-utils launches SGLang via `python`; ensure it points at the active python3.
+        "python -c 'import sglang' || ln -sf \"$(command -v python3)\" /usr/local/bin/python",
+        "python -c 'import sglang'",
+    )
+    .add_local_python_source("stitch")
+)
+app = modal.App(config.app_name, image=image)
+
+
+@app.cls(
+    cpu=1,
+    memory=2048,
+    min_containers=0,
+    max_containers=1,
+    scaledown_window=600,
+    timeout=math.ceil(2 * config.clocks.barrier),
+    env=ENV,
+)
+@modal.concurrent(max_inputs=1000)
+class Control:
+    @modal.enter()
+    def enter(self):
+        store = modal.Dict.from_name("stitch-control-state", create_if_missing=True)
+        initial = store.get(config.run_id)
+        self.service = ControlService(
+            config.clocks,
+            state=initial,
+            on_state=lambda snapshot: store.__setitem__(config.run_id, snapshot),
+        )
+        self.pool = modal.Server.from_name(config.app_name, "EnginePool")
+        threading.Thread(target=self._size_pool, daemon=True).start()
+
+    @modal.method()
+    def open(self, engine_id: str, version: int, start_id: str | None) -> dict:
+        return self.service.open(engine_id, version, start_id)
+
+    @modal.method()
+    def next(
+        self,
+        engine_id: str,
+        version: int,
+        seen: int,
+        start_id: str | None,
+        busy: bool = False,
+    ) -> dict:
+        return self.service.next(engine_id, version, seen, start_id, busy=busy)
+
+    @modal.method()
+    def served(self, engine_id: str, version: int, stats: dict, start_id: str) -> dict:
+        return self.service.served(engine_id, version, stats, start_id)
+
+    @modal.method()
+    def fail(self, engine_id: str, version: int) -> None:
+        self.service.fail(engine_id, version)
+
+    @modal.method()
+    def leave(self, engine_id: str) -> None:
+        self.service.leave(engine_id)
+
+    @modal.method()
+    def run_config(self) -> str:
+        return os.environ["STITCH_RUN"]
+
+    @modal.method()
+    def status(self) -> dict:
+        return self.service.status()
+
+    @modal.asgi_app(requires_proxy_auth=True)
+    def api(self):
+        from fastapi import FastAPI, HTTPException
+
+        web, service = FastAPI(), self.service
+
+        @web.get("/info")
+        def info() -> dict:
+            return {"inference_url": self.pool.get_url()}
+
+        @web.post("/start")
+        def start(body: dict) -> dict:
+            return {
+                "inference_url": self.pool.get_url(),
+                **service.start(int(body["version"]), body.get("publication")),
+            }
+
+        @web.post("/versions")
+        def versions(body: dict) -> dict:
+            try:
+                return service.publish(
+                    int(body["version"]),
+                    int(body["base_version"]),
+                    int(body["start"]),
+                    body["start_id"],
+                    body.get("publication"),
+                )
+            except Refused as error:
+                raise HTTPException(409, str(error)) from None
+            except Failed as error:
+                raise HTTPException(422, str(error)) from None
+
+        @web.get("/status")
+        def status(
+            start: int | None = None,
+            start_id: str | None = None,
+            head: int | None = None,
+            publication: str | None = None,
+        ) -> dict:
+            try:
+                return service.status(
+                    start,
+                    start_id,
+                    head,
+                    None if publication is None else json.loads(publication),
+                )
+            except Refused as error:
+                raise HTTPException(409, str(error)) from None
+
+        return web
+
+    def _size_pool(self) -> None:
+        """Drops min_containers to 0 while the run is idle and restores it on activity."""
+        asked: int | None = None
+        while True:
+            target = 0 if self.service.is_idle() else config.pool.min_containers
+            if target != asked:
+                self.pool.autoscaler.update(min_containers=target)
+                asked = target
+            time.sleep(config.clocks.wait)
+
+
+# XDG_CACHE_HOME covers FlashInfer and CuTe DSL kernel caches.
+CACHE_FOLDERS = {
+    "SGLANG_CACHE_DIR": "sglang",
+    "TRITON_CACHE_DIR": "triton",
+    "TORCHINDUCTOR_CACHE_DIR": "inductor",
+    "CUDA_CACHE_PATH": "nv",
+    "XDG_CACHE_HOME": "xdg",
+    "TILELANG_CACHE_DIR": "tilelang",
+    "DG_JIT_CACHE_DIR": "deep_gemm",
+}
+LOCAL_COMPILE_CACHE = Path("/root/compile-cache")
+
+
+def compile_cache_key(
+    image_name: str,
+    image_commands: list[str],
+    gpu: str,
+    checkpoint: str,
+) -> str:
+    """Stable archive key combining base image, overlay commands, GPU model, and checkpoint name."""
+    parts = [image_name, gpu, Path(checkpoint).name]
+    if image_commands:
+        digest = hashlib.sha256("\n".join(image_commands).encode()).hexdigest()[:12]
+        parts.insert(1, digest)
+    return "__".join(re.sub(r"[^A-Za-z0-9._-]", "_", part) for part in parts)
+
+
+class CompileCache:
+    """Stores compiled kernels as one archive per image/overlay/GPU/model on a shared Volume."""
+
+    def __init__(self, volume: modal.Volume):
+        gpu = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()[0]
+        name = compile_cache_key(
+            config.image, config.image_commands, gpu, config.checkpoint
+        )
+        self.volume, self.archive = volume, Path(COMPILE_CACHE_MOUNT, f"{name}.tar")
+        self.restored = 0
+
+    def restore(self) -> dict[str, str]:
+        """Unpacks the archive onto local disk and returns the cache env vars."""
+        LOCAL_COMPILE_CACHE.mkdir(parents=True, exist_ok=True)
+        if self.archive.is_file():
+            try:
+                subprocess.run(
+                    ["tar", "-xf", str(self.archive), "-C", str(LOCAL_COMPILE_CACHE)],
+                    check=True,
+                )
+            except subprocess.CalledProcessError:
+                logger.warning("the compile cache was not restored", exc_info=True)
+        self.restored = _file_count(LOCAL_COMPILE_CACHE)
+        return {
+            variable: str(LOCAL_COMPILE_CACHE / folder)
+            for variable, folder in CACHE_FOLDERS.items()
+        }
+
+    def save(self) -> None:
+        """Atomically writes back the archive when this engine compiled additional kernels."""
+        try:
+            if _file_count(LOCAL_COMPILE_CACHE) == self.restored:
+                return
+            partial = self.archive.with_name(
+                f"{self.archive.name}.{os.environ['MODAL_TASK_ID']}"
+            )
+            subprocess.run(
+                ["tar", "-cf", str(partial), "-C", str(LOCAL_COMPILE_CACHE), "."],
+                check=True,
+            )
+            partial.rename(self.archive)
+            self.volume.commit()
+        except Exception:
+            logger.warning("the compile cache was not saved", exc_info=True)
+
+
+def _file_count(folder: Path) -> int:
+    return sum(len(files) for _, _, files in os.walk(folder))
+
+
+def _node(cls):
+    """Wraps a whole-node engine (4 A10 or 8 other GPUs) as a single-node cluster."""
+    gpu_type, _, count = config.pool.gpu.upper().partition(":")
+    if "+" in gpu_type or int(count or 1) != (4 if gpu_type == "A10" else 8):
+        return cls
+    return modal.clustered(size=1)(cls)
+
+
+@app.server(
+    gpu=config.pool.gpu,
+    port=PORT,
+    startup_timeout=config.pool.startup_timeout,
+    min_containers=config.pool.min_containers,
+    max_containers=config.pool.max_containers,
+    buffer_containers=config.pool.buffer_containers,
+    target_concurrency=config.pool.target_concurrency,
+    scaledown_window=config.pool.scaledown_window,
+    exit_grace_period=config.pool.exit_grace_period,
+    routing_region=config.pool.routing_region,
+    compute_region=config.pool.compute_region,
+    cpu=config.pool.cpu,
+    memory=config.pool.memory,
+    volumes=engine_volumes,
+    env=ENV,
+    experimental_options=config.server_options,
+)
+@_node
+class EnginePool:
+    @modal.enter()
+    def enter(self):
+        cache = CompileCache(compile_cache_volume) if compile_cache_volume else None
+        engine = SGLang(
+            config.checkpoint,
+            version=-1,
+            port=PORT,
+            config=dataclasses.replace(
+                config.engine,
+                env={**(cache.restore() if cache else {}), **config.engine.env},
+            ),
+            startup_timeout=config.pool.startup_timeout,
+            engine_id=os.environ["MODAL_TASK_ID"],
+        )
+        control = ControlClient(Control(), os.environ["MODAL_TASK_ID"], config.clocks)
+        self.container = EngineContainer(
+            engine,
+            control,
+            Path(config.versions),
+            versions_volume.reload,
+        )
+        self.container.enter()
+        if cache:
+            threading.Thread(target=cache.save, daemon=True).start()
+
+    @modal.exit()
+    def exit(self):
+        self.container.exit()

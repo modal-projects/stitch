@@ -1,0 +1,188 @@
+"""SGLang as Stitch's engine: one server in this container, synced through Miles gpu-delta."""
+
+import asyncio
+import json
+import secrets
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+PAUSE_MODES = ("in_place", "retract")
+
+
+@dataclass(frozen=True)
+class SGLangConfig:
+    """How each engine runs SGLang."""
+
+    server_args: dict[str, str]
+    env: dict[str, str] = field(default_factory=dict)
+    pause_mode: str = "in_place"
+
+    def __post_init__(self):
+        if self.pause_mode not in PAUSE_MODES:
+            raise ValueError(
+                f"pause mode {self.pause_mode!r} is not one of {PAUSE_MODES}"
+            )
+
+    @property
+    def dp_ranks(self) -> int:
+        """The engine's DP ranks as SGLang counts them: replicas times attention-DP groups."""
+        return self._replicas * self._attention_groups
+
+    @property
+    def attention_dp(self) -> bool:
+        """Whether SGLang runs attention DP, as Miles decides it."""
+        return self._attention_groups > 1 or (
+            "--enable-dp-attention" in self.server_args and self._replicas > 1
+        )
+
+    @property
+    def _replicas(self) -> int:
+        args = self.server_args
+        return int(args.get("--dp-size", args.get("--data-parallel-size", "1")))
+
+    @property
+    def _attention_groups(self) -> int:
+        args = self.server_args
+        return int(
+            args.get("--attn-dp-size", args.get("--attention-data-parallel-size", "1"))
+        )
+
+
+class _Receiver:
+    """Adapter exposing SGLang's local admin POST endpoint to Miles' async gpu-delta client."""
+
+    def __init__(self, sglang: "SGLang"):
+        self.sglang = sglang
+
+    async def _make_request(self, endpoint: str, payload: dict) -> dict:
+        return await asyncio.to_thread(self.sglang._post, f"/{endpoint}", payload)
+
+
+class SGLang:
+    """Serves a checkpoint; admin endpoints require a per-container key held only here."""
+
+    def __init__(
+        self,
+        checkpoint: str,
+        version: int,
+        port: int,
+        config: SGLangConfig,
+        startup_timeout: int,
+        engine_id: str,
+    ):
+        self.version, self.config, self.engine_id = version, config, engine_id
+        self.admin_key = secrets.token_urlsafe(32)
+        from autoinference_utils.endpoint import SGLangEndpoint
+
+        self.endpoint = SGLangEndpoint(
+            model_path=checkpoint,
+            worker_port=port,
+            extra_server_args={
+                # Match Miles' tokenizer backend default; autoinference-utils would choose fastokens.
+                "--tokenizer-backend": "huggingface",
+                **config.server_args,
+                "--weight-version": str(version),
+                "--admin-api-key": self.admin_key,
+            },
+            health_timeout=startup_timeout,
+            log_requests_level=-1,
+            watch=False,
+        )
+        # Compress replies since egress is billed per byte; config.env can override.
+        self.endpoint.extra_env = {
+            "SGLANG_ENABLE_RESPONSE_COMPRESSION": "1",
+            **config.env,
+        }
+
+    def start(self) -> None:
+        self.endpoint.start()
+
+    def warm_up(self) -> None:
+        """Triggers lazy kernel compilation before the engine opens to rollout traffic."""
+        body = {
+            "text": ["Hello"] * 16,
+            "sampling_params": {"temperature": 1.0, "max_new_tokens": 16},
+        }
+        self._post("/generate", body)
+
+    def watch(self) -> None:
+        """Ends the container if SGLang exits or fails health checks for 60 s."""
+        self.endpoint.watch(failure_timeout=60)
+
+    def sync(self, versions: Path, publication: dict, version: int) -> dict:
+        """Applies every gpu-delta publication from the engine's committed state to `publication`."""
+        from miles.backends.training_utils.weight_update.protocols.gpu_delta.session import (
+            activate_engine,
+            committed_endpoint,
+            publication_chain,
+        )
+
+        info = self._post("/get_gpu_delta_info", {"engine_id": self.engine_id})
+        participants = [row["identity"] for row in info["participants"]]
+        committed = committed_endpoint(info, participants, publication["plan_digest"])
+        chain = publication_chain(versions, publication, committed)
+        if not chain:
+            raise RuntimeError(f"weights are already at {committed}")
+        receiver = _Receiver(self)
+        reply = None
+        for index, step in enumerate(chain):
+            label = str(version) if index == len(chain) - 1 else None
+            reply = asyncio.run(
+                activate_engine(
+                    receiver,
+                    step,
+                    participants,
+                    uuid.uuid4().hex,
+                    label,
+                    None,
+                    pause_mode=self.config.pause_mode,
+                )
+            )
+        self.version = version
+        return {"publications": len(chain), **reply["timings"]}
+
+    def busy(self) -> bool:
+        """Whether any DP rank currently has running or waiting requests."""
+        loads = json.loads(self._get("/v1/loads?include=core"))["loads"]
+        return any(
+            load["num_running_reqs"] > 0 or load["num_waiting_reqs"] > 0
+            for load in loads
+        )
+
+    def abort_all(self) -> None:
+        """Ends every request in flight with finish_reason abort."""
+        self._post("/abort_request", {"abort_all": True}, timeout=60)
+
+    def stop(self) -> None:
+        """Lets in-flight requests finish, then stops SGLang."""
+        self.endpoint.stop()
+
+    def _get(self, path: str) -> str:
+        with urllib.request.urlopen(
+            f"{self.endpoint.base_url}{path}", timeout=30
+        ) as reply:
+            return reply.read().decode()
+
+    def _post(self, path: str, body: dict, timeout: float | None = None) -> dict:
+        request = urllib.request.Request(
+            f"{self.endpoint.base_url}{path}",
+            data=json.dumps(body).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.admin_key}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as reply:
+                data = reply.read()
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(
+                f"SGLang {path}: HTTP {error.code} {error.read().decode()[:2000]}"
+            ) from None
+        result = json.loads(data) if data.startswith((b"{", b"[")) else {}
+        if isinstance(result, dict) and result.get("success") is False:
+            raise RuntimeError(f"SGLang {path}: {result.get('message')}")
+        return result
