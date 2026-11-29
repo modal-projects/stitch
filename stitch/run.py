@@ -47,9 +47,16 @@ class RunConfig:
     versions: str
     engine: SGLangConfig
     pool: PoolConfig
+    adapters: str | None = None
     image_commands: list[str] = field(default_factory=list)
     compile_cache: str | None = "stitch-compile-cache"
     clocks: Clocks = Clocks()
+
+    def __post_init__(self):
+        if self.adapters is not None and self.engine.attention_dp:
+            raise ValueError(
+                "adapters are not supported with attention DP (SGLang requires pinned adapters under attention DP)"
+            )
 
     @property
     def app_name(self) -> str:
@@ -59,6 +66,15 @@ class RunConfig:
     def versions_volume(self) -> str:
         """The Volume the trainer commits each version to and the engines reload: STITCH_VERSIONS_VOLUME."""
         return self.volumes[self.mount_of(self.versions)]
+
+    @property
+    def adapters_volume(self) -> str | None:
+        """The Volume the trainer commits multi-LoRA adapters to: STITCH_ADAPTERS_VOLUME."""
+        return (
+            None
+            if self.adapters is None
+            else self.volumes[self.mount_of(self.adapters)]
+        )
 
     @property
     def server_options(self) -> dict[str, str | bool | int]:
@@ -119,8 +135,13 @@ class Run:
         try:
             store = modal.Dict.from_name("stitch-control-state")
             store.pop(self.app_name.removeprefix("stitch-"), None)
-        except Exception:
+        except modal.exception.NotFoundError:
             pass
+        except modal.exception.Error as error:
+            warnings.warn(
+                f"could not remove stitch-control-state entry for {self.app_name}: {error}",
+                stacklevel=2,
+            )
 
 
 def create_run(config: RunConfig) -> Run:
@@ -131,6 +152,15 @@ def create_run(config: RunConfig) -> Run:
             f"versions and the checkpoint share the Volume {checkpoint_volume}: reloading that Volume "
             "evicts the checkpoint page cache (~0.08 s/GB), delaying the first version. Put versions "
             "on a separate Volume.",
+            stacklevel=2,
+        )
+    if (
+        config.adapters_volume is not None
+        and config.adapters_volume == checkpoint_volume
+    ):
+        warnings.warn(
+            f"adapters and the checkpoint share the Volume {checkpoint_volume}: reloading that Volume "
+            "evicts the checkpoint page cache. Put adapters on a separate Volume.",
             stacklevel=2,
         )
     control = modal.Cls.from_name(config.app_name, "Control")()

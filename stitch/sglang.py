@@ -13,6 +13,14 @@ from pathlib import Path
 PAUSE_MODES = ("in_place", "retract")
 
 
+class SGLangError(RuntimeError):
+    """Non-2xx or unsuccessful reply from an SGLang HTTP endpoint, carrying the HTTP status when known."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
 @dataclass(frozen=True)
 class SGLangConfig:
     """How each engine runs SGLang."""
@@ -179,6 +187,23 @@ class SGLang:
         self.version = version
         return {"publications": len(chain), **reply["timings"]}
 
+    def update_lora(self, lora_name: str, lora_path: str, weight_version: str) -> dict:
+        """Applies or re-points one multi-LoRA adapter in place via /update_lora_adapter."""
+        return self._post(
+            "/update_lora_adapter",
+            {
+                "lora_name": lora_name,
+                "lora_path": lora_path,
+                "weight_version": weight_version,
+                "pause_mode": self.config.pause_mode,
+                "pinned": False,
+            },
+        )
+
+    def unload_lora(self, lora_name: str) -> dict:
+        """Removes one multi-LoRA adapter from the engine catalog and GPU slots."""
+        return self._post("/unload_lora_adapter", {"lora_name": lora_name})
+
     def busy(self) -> bool:
         """Whether any DP rank currently has running or waiting requests."""
         loads = json.loads(self._get("/v1/loads?include=core"))["loads"]
@@ -214,10 +239,11 @@ class SGLang:
             with urllib.request.urlopen(request, timeout=timeout) as reply:
                 data = reply.read()
         except urllib.error.HTTPError as error:
-            raise RuntimeError(
-                f"SGLang {path}: HTTP {error.code} {error.read().decode()[:2000]}"
+            raise SGLangError(
+                f"SGLang {path}: HTTP {error.code} {error.read().decode()[:2000]}",
+                status=error.code,
             ) from None
         result = json.loads(data) if data.startswith((b"{", b"[")) else {}
         if isinstance(result, dict) and result.get("success") is False:
-            raise RuntimeError(f"SGLang {path}: {result.get('message')}")
+            raise SGLangError(f"SGLang {path}: {result.get('message')}")
         return result

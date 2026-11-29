@@ -15,11 +15,12 @@ from pathlib import Path
 import modal
 
 from stitch.control import ControlService, Failed, Refused
-from stitch.engine import ControlClient, EngineContainer
+from stitch.engine import AdapterStage, ControlClient, EngineContainer
 from stitch.run import RunConfig
 from stitch.sglang import SGLang
 
 PORT = 8000
+ADAPTERS_PRIVATE_MOUNT = "/stitch-adapters"
 logger = logging.getLogger(__name__)
 _handler = logging.StreamHandler()
 _handler.setFormatter(
@@ -32,22 +33,40 @@ logging.getLogger("stitch").propagate = False
 config = RunConfig.from_json(os.environ["STITCH_RUN"])
 ENV = {"STITCH_RUN": os.environ["STITCH_RUN"]}
 # Engines only read run Volumes; read-only mounts reload without committing first.
-# The versions Volume always uses Modal VolumeFS v2 for fast batch_upload and parallel reads.
+# The versions and adapters Volumes always use Modal VolumeFS v2 for fast writes and parallel reads.
 versions_mount = config.mount_of(config.versions)
+adapters_mount = (
+    config.mount_of(config.adapters) if config.adapters is not None else None
+)
+v2_mounts = {m for m in (versions_mount, adapters_mount) if m is not None}
 volumes = {
     mount: modal.Volume.from_name(
-        name, **({"version": 2} if mount == versions_mount else {})
+        name, **({"version": 2} if mount in v2_mounts else {})
     ).with_mount_options(read_only=True)
     for mount, name in config.volumes.items()
 }
 versions_volume = volumes[versions_mount]
+adapters_volume = (
+    modal.Volume.from_name(config.adapters_volume, version=2).with_mount_options(
+        read_only=True
+    )
+    if config.adapters_volume is not None
+    else None
+)
 COMPILE_CACHE_MOUNT = "/compile-cache"
 compile_cache_volume = (
     modal.Volume.from_name(config.compile_cache, create_if_missing=True, version=2)
     if config.compile_cache
     else None
 )
-engine_volumes = dict(volumes)
+# Mount the adapters Volume privately so local copies live at config.adapters without holding Volume FDs.
+engine_volumes = {
+    mount: vol
+    for mount, vol in volumes.items()
+    if mount != adapters_mount or mount == versions_mount
+}
+if adapters_volume is not None:
+    engine_volumes[ADAPTERS_PRIVATE_MOUNT] = adapters_volume
 if compile_cache_volume:
     engine_volumes[COMPILE_CACHE_MOUNT] = compile_cache_volume
 
@@ -97,8 +116,21 @@ class Control:
         threading.Thread(target=self._size_pool, daemon=True).start()
 
     @modal.method()
-    def open(self, engine_id: str, version: int, start_id: str | None) -> dict:
-        return self.service.open(engine_id, version, start_id)
+    def open(
+        self,
+        engine_id: str,
+        version: int,
+        start_id: str | None,
+        adapters_seq: int = 0,
+        adapters_id: str | None = None,
+    ) -> dict:
+        return self.service.open(
+            engine_id,
+            version,
+            start_id,
+            adapters_seq=adapters_seq,
+            adapters_id=adapters_id,
+        )
 
     @modal.method()
     def next(
@@ -108,12 +140,39 @@ class Control:
         seen: int,
         start_id: str | None,
         busy: bool = False,
+        adapters_seq: int = 0,
+        adapters_id: str | None = None,
+        adapters_seen: int | None = None,
+        adapters_seen_id: str | None = None,
     ) -> dict:
-        return self.service.next(engine_id, version, seen, start_id, busy=busy)
+        return self.service.next(
+            engine_id,
+            version,
+            seen,
+            start_id,
+            busy=busy,
+            adapters_seq=adapters_seq,
+            adapters_id=adapters_id,
+            adapters_seen=adapters_seen,
+            adapters_seen_id=adapters_seen_id,
+        )
 
     @modal.method()
     def served(self, engine_id: str, version: int, stats: dict, start_id: str) -> dict:
         return self.service.served(engine_id, version, stats, start_id)
+
+    @modal.method()
+    def adapters_synced(
+        self,
+        engine_id: str,
+        seq: int,
+        adapters_id: str,
+        start_id: str | None,
+        errors: dict[str, str] | None = None,
+    ) -> dict:
+        return self.service.adapters_synced(
+            engine_id, seq, adapters_id, start_id, errors=errors
+        )
 
     @modal.method()
     def fail(self, engine_id: str, version: int) -> None:
@@ -157,6 +216,21 @@ class Control:
                     int(body["start"]),
                     body["start_id"],
                     body.get("publication"),
+                )
+            except Refused as error:
+                raise HTTPException(409, str(error)) from None
+            except Failed as error:
+                raise HTTPException(422, str(error)) from None
+
+        @web.post("/adapters")
+        def adapters(body: dict) -> dict:
+            try:
+                return service.publish_adapter(
+                    body["path"],
+                    body.get("mode", "snapshot"),
+                    bool(body.get("withdrawn", False)),
+                    int(body["start"]),
+                    body["start_id"],
                 )
             except Refused as error:
                 raise HTTPException(409, str(error)) from None
@@ -318,11 +392,20 @@ class EnginePool:
             engine_id=os.environ["MODAL_TASK_ID"],
         )
         control = ControlClient(Control(), os.environ["MODAL_TASK_ID"], config.clocks)
+        adapter_stage = None
+        if config.adapters is not None and adapters_volume is not None:
+            rel = Path(config.adapters).relative_to(config.mount_of(config.adapters))
+            adapter_stage = AdapterStage(
+                local_root=Path(config.adapters),
+                volume_root=Path(ADAPTERS_PRIVATE_MOUNT) / rel,
+                reload=adapters_volume.reload,
+            )
         self.container = EngineContainer(
             engine,
             control,
             Path(config.versions),
             versions_volume.reload,
+            adapter_stage=adapter_stage,
         )
         self.container.enter()
         if cache:
