@@ -1,7 +1,7 @@
 [project]
 name = "stitch"
 version = "0.1.0"
-description = "Autoscaled inference engines on Modal that follow a trainer's weights through lossless deltas"
+description = "Autoscaled SGLang inference pools on Modal with full-weight deltas, single-LoRA, multi-LoRA, GPU fallback, and elastic autoscaling"
 requires-python = ">=3.11"
 dependencies = [
     "autoinference-utils==0.3.0",
