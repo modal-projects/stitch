@@ -29,9 +29,9 @@ from configs import CONFIGS, Config
 SGLANG_REPO = os.environ.get(
     "SGLANG_REPO", "https://github.com/modal-projects/sglang.git"
 )
-SGLANG_BRANCH = os.environ.get("SGLANG_BRANCH", "stitch-dev")
+SGLANG_BRANCH = os.environ.get("SGLANG_BRANCH", "stitch")
 MILES_REPO = os.environ.get("MILES_REPO", "https://github.com/modal-projects/miles.git")
-MILES_BRANCH = os.environ.get("MILES_BRANCH", "stitch-dev")
+MILES_BRANCH = os.environ.get("MILES_BRANCH", "stitch")
 SGLANG_SOURCE = os.environ.get("SGLANG_SOURCE")
 MILES_SOURCE = os.environ.get("MILES_SOURCE")
 
