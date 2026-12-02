@@ -48,7 +48,7 @@ Every Stitch Control and Inference endpoint is protected by **Modal Proxy Auth**
         https://<your-stitch-control-url>/info
    ```
 
-> **Pinned engine/trainer branches:** `v0.1.0` pairs with `modal-projects/sglang@stitch` and `modal-projects/miles@stitch` on top of `radixark/miles:dev-202611281237` (with `nvidia-libnvcomp-cu13==6.0.0.12` installed on trainer and engine images for `gpu-delta`).
+> **Pinned engine/trainer branches:** `v0.1.0` pairs with `modal-projects/sglang@stitch` and `modal-projects/miles@stitch` on top of `radixark/miles:dev-202612031157` (with `nvidia-libnvcomp-cu13==6.0.0.12` installed on trainer and engine images for `gpu-delta`).
 
 ---
 
@@ -63,7 +63,7 @@ from stitch import GpuOverride, PoolConfig, RunConfig, SGLangConfig, create_run
 run = create_run(
     RunConfig(
         run_id="qwen36-rl-01",
-        image="radixark/miles:dev-202611281237",  # or your Modal image ID (`im-...`) with sglang:stitch
+        image="radixark/miles:dev-202612031157",  # or your Modal image ID (`im-...`) with sglang:stitch
         volumes={
             "/checkpoints": "miles-checkpoints",
             "/versions": "stitch-versions-v2",
@@ -143,7 +143,7 @@ from stitch import PoolConfig, RunConfig, SGLangConfig, StitchClient, create_run
 run = create_run(
     RunConfig(
         run_id="spindle-pool-01",
-        image="radixark/miles:dev-202611281237",
+        image="radixark/miles:dev-202612031157",
         volumes={"/checkpoints": "miles-checkpoints", "/versions": "stitch-versions-v2", "/adapters": "stitch-adapters-v2"},
         checkpoint="/checkpoints/qwen3-6-35b-a3b-release-bf16",
         versions="/versions/spindle-pool-01",

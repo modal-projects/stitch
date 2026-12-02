@@ -35,7 +35,7 @@ MILES_BRANCH = os.environ.get("MILES_BRANCH", "stitch")
 SGLANG_SOURCE = os.environ.get("SGLANG_SOURCE")
 MILES_SOURCE = os.environ.get("MILES_SOURCE")
 
-MILES_IMAGE = "radixark/miles:dev-202611281237"
+MILES_IMAGE = "radixark/miles:dev-202612031157"
 MILES, MILES_OVERLAY = "/root/miles", "/root/miles-overlay"
 MILES_DIRS = ("miles", "miles_plugins", "scripts", "tools")
 MEGATRON_PATH = "/root/Megatron-LM"
@@ -569,6 +569,29 @@ class Engine:
                 os.killpg(self.process.pid, signal.SIGKILL)
 
 
+_MODEL_CUTS: dict[str, tuple[str, dict[str, object]]] = {
+    "deepseek-v4.1-7layer": (
+        "deepseek-v4.1",
+        {"nlayers": 7, "compress_ratios": "[0,0,2,2,1,1,1]"},
+    ),
+    "glm5.3-flash-5layer": (
+        "glm5.3-flash",
+        {"nlayers": 5, "first_k_dense_replace": 3},
+    ),
+}
+
+
+def _model_args_cli(model_type: str | None) -> str:
+    if model_type is None:
+        return ""
+    from miles.utils.external_utils.model_args_utils import load_model_args
+
+    base, kwargs = _MODEL_CUTS.get(model_type, (model_type, {}))
+    return " ".join(
+        shlex.quote(token) for token in load_model_args(base, **kwargs).split()
+    )
+
+
 def train(
     config: Config, log: Path, train_args: str, fully_async: bool, cpus: int = CPUS // 4
 ) -> None:
@@ -584,7 +607,6 @@ def train(
     subprocess.run(start, env=env, check=True)
     if config.train_nodes > 1:
         _wait_for_nodes(config.train_nodes)
-    from miles.utils.external_utils.model_args_utils import shell_safe_model_args
 
     pythonpath = ":".join(
         filter(None, [MILES, MEGATRON_PATH, REWARD_DIR, os.environ.get("PYTHONPATH")])
@@ -604,7 +626,7 @@ def train(
     command = (
         f"ray job submit --runtime-env-json {shlex.quote(json.dumps(runtime_env))} -- "
         f"python3 {MILES}/{'train_async.py' if fully_async else 'train.py'} "
-        f"{shell_safe_model_args(config.megatron_model_type)} "
+        f"{_model_args_cli(config.megatron_model_type)} "
         f"{train_args}{'--fully-async ' if fully_async else ''}"
     )
     try:
@@ -735,29 +757,47 @@ def server_args(engine_args: str) -> dict[str, str]:
     return args
 
 
+def _hf_weight_files(checkpoint: Path) -> list[Path]:
+    index = checkpoint / "model.safetensors.index.json"
+    if index.is_file():
+        return sorted(
+            {
+                checkpoint / name
+                for name in json.loads(index.read_text())["weight_map"].values()
+            }
+        )
+    return sorted(checkpoint.glob("*.safetensors"))
+
+
 def in_checkpoint_dtypes(save: Path, checkpoint: Path) -> Path:
-    """Casts saved float tensors to the rollout checkpoint's canonical dtypes."""
+    """Casts saved floats to `checkpoint`'s dtypes and fills in any unexported base tensors."""
     import torch
     from safetensors import safe_open
     from safetensors.torch import save_file
 
     floats = {"F32": torch.float32, "BF16": torch.bfloat16, "F16": torch.float16}
+    checkpoint_files = _hf_weight_files(checkpoint)
     canonical = {}
-    for path in checkpoint.glob("*.safetensors"):
+    for path in checkpoint_files:
         with safe_open(path, "pt") as f:
             canonical.update((name, f.get_slice(name).get_dtype()) for name in f.keys())
     target = save.with_name(f"{save.name}-checkpoint-dtypes")
     target.mkdir()
+    present: set[str] = set()
     for path in save.iterdir():
+        if path.name == "model.safetensors.index.json":
+            continue
         casts = {}
         if path.suffix == ".safetensors":
             with safe_open(path, "pt") as f:
-                for name in f.keys():
+                keys = list(f.keys())
+                present.update(keys)
+                for name in keys:
                     dtype, wanted = f.get_slice(name).get_dtype(), canonical.get(name)
                     if dtype != wanted and dtype in floats and wanted in floats:
                         casts[name] = floats[wanted]
                 if casts:
-                    tensors = {name: f.get_tensor(name) for name in f.keys()}
+                    tensors = {name: f.get_tensor(name) for name in keys}
                     metadata = f.metadata()
         if not casts:
             (target / path.name).symlink_to(path)
@@ -766,6 +806,41 @@ def in_checkpoint_dtypes(save: Path, checkpoint: Path) -> Path:
             {name: t.to(casts.get(name, t.dtype)) for name, t in tensors.items()},
             target / path.name,
             metadata,
+        )
+    index_path = save / "model.safetensors.index.json"
+    if index_path.is_file():
+        index = json.loads(index_path.read_text())
+        weight_map: dict[str, str] = dict(index.get("weight_map", {}))
+        total_size = int(index.get("metadata", {}).get("total_size", 0))
+    else:
+        weight_map = {}
+        total_size = 0
+        for path in sorted(target.glob("*.safetensors")):
+            with safe_open(path, "pt") as f:
+                for name in f.keys():
+                    weight_map[name] = path.name
+                    total_size += f.get_tensor(name).nbytes
+    extra_idx = 0
+    for source in checkpoint_files:
+        with safe_open(source, "pt") as f:
+            missing = {
+                name: f.get_tensor(name) for name in f.keys() if name not in present
+            }
+        if not missing:
+            continue
+        extra_idx += 1
+        shard_name = f"model-base-{extra_idx:05d}.safetensors"
+        save_file(missing, target / shard_name)
+        for name, tensor in missing.items():
+            weight_map[name] = shard_name
+            present.add(name)
+            total_size += tensor.nbytes
+    if index_path.is_file() or extra_idx > 0:
+        (target / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {"metadata": {"total_size": total_size}, "weight_map": weight_map},
+                indent=2,
+            )
         )
     return target
 
