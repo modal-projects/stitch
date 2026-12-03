@@ -4,7 +4,7 @@ Detailed HTTP Control API, Volume v2 adapter layout, and module architecture for
 
 ## HTTP Control API
 
-All Control API endpoints require Modal Proxy Auth (`Modal-Key` + `Modal-Secret` or `Authorization: Bearer <id>.<secret>`). `StitchClient` reads `MODAL_PROXY_TOKEN_ID` / `MODAL_PROXY_TOKEN_SECRET` (or `MODAL_KEY` / `MODAL_SECRET`, or `MILES_ROLLOUT_EXTERNAL_API_KEY` formatted as `id:secret` or `id.secret`) automatically when not passed explicitly.
+All Control API endpoints require Modal Proxy Auth (`Modal-Key` + `Modal-Secret` or `Authorization: Bearer <id>.<secret>`). `StitchClient` reads `MODAL_PROXY_TOKEN`, `MODAL_PROXY_TOKEN_ID` / `MODAL_PROXY_TOKEN_SECRET`, `MODAL_KEY` / `MODAL_SECRET`, or `MILES_ROLLOUT_EXTERNAL_API_KEY` (`id.secret` or `id:secret`) automatically when not passed explicitly.
 
 | Route | `StitchClient` Method | Request Body / Params | Response / Errors |
 | --- | --- | --- | --- |

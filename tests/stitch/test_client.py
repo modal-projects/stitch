@@ -45,6 +45,7 @@ def _start_mock_server(handler_fn):
 
 
 def test_stitch_client_routes_payloads_and_run_convenience_methods(monkeypatch):
+    monkeypatch.delenv("MODAL_PROXY_TOKEN", raising=False)
     monkeypatch.delenv("MODAL_PROXY_TOKEN_ID", raising=False)
     monkeypatch.delenv("MODAL_PROXY_TOKEN_SECRET", raising=False)
     monkeypatch.delenv("MODAL_KEY", raising=False)
@@ -216,6 +217,7 @@ def test_stitch_client_typed_errors():
 
 def test_stitch_client_env_auth_header_resolution(monkeypatch):
     for var in (
+        "MODAL_PROXY_TOKEN",
         "MODAL_PROXY_TOKEN_ID",
         "MODAL_PROXY_TOKEN_SECRET",
         "MODAL_KEY",
@@ -227,6 +229,15 @@ def test_stitch_client_env_auth_header_resolution(monkeypatch):
     with pytest.raises(ValueError, match="both be set"):
         StitchClient("http://example.invalid", proxy_key="only-key")
 
+    monkeypatch.setenv("MODAL_PROXY_TOKEN", "wk-tok.ws-tok")
+    c0 = StitchClient("http://example.invalid")
+    assert c0._auth_headers == {
+        "Modal-Key": "wk-tok",
+        "Modal-Secret": "ws-tok",
+        "Authorization": "Bearer wk-tok.ws-tok",
+    }
+
+    monkeypatch.delenv("MODAL_PROXY_TOKEN")
     monkeypatch.setenv("MODAL_PROXY_TOKEN_ID", "env-k")
     monkeypatch.setenv("MODAL_PROXY_TOKEN_SECRET", "env-s")
     c1 = StitchClient("http://example.invalid")
@@ -238,6 +249,17 @@ def test_stitch_client_env_auth_header_resolution(monkeypatch):
 
     monkeypatch.delenv("MODAL_PROXY_TOKEN_ID")
     monkeypatch.delenv("MODAL_PROXY_TOKEN_SECRET")
+    monkeypatch.setenv("MODAL_KEY", "dk")
+    monkeypatch.setenv("MODAL_SECRET", "ds")
+    c_dojo = StitchClient("http://example.invalid")
+    assert c_dojo._auth_headers == {
+        "Modal-Key": "dk",
+        "Modal-Secret": "ds",
+        "Authorization": "Bearer dk.ds",
+    }
+
+    monkeypatch.delenv("MODAL_KEY")
+    monkeypatch.delenv("MODAL_SECRET")
     monkeypatch.setenv("MILES_ROLLOUT_EXTERNAL_API_KEY", "ak:as")
     c2 = StitchClient("http://example.invalid")
     assert c2._auth_headers == {

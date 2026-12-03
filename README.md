@@ -31,20 +31,23 @@ modal volume create --version=2 stitch-adapters-v2
 
 ### 3. Create a Modal Proxy Auth Token
 Every Stitch Control and Inference endpoint is protected by **Modal Proxy Auth** (separate from your regular Modal API token):
-1. In the Modal dashboard, go to **Settings → Proxy Auth Tokens** and create a token (`wk-...` / `ws-...`).
+1. Create a proxy auth token via the Modal CLI (or in the dashboard under **Settings → Proxy Auth Tokens**):
+   ```bash
+   modal workspace proxy-tokens create --name stitch
+   # If workspace RBAC is enabled, allow the token for your Modal environment:
+   # modal workspace proxy-tokens allow <wk-...> <environment>
+   ```
 2. Export it where your trainer or client runs:
    ```bash
-   # Used by StitchClient and `stitch` CLI
-   export MODAL_PROXY_TOKEN_ID="wk-..."
-   export MODAL_PROXY_TOKEN_SECRET="ws-..."
+   # Used by StitchClient and `stitch` CLI (`MODAL_PROXY_TOKEN_ID` / `MODAL_PROXY_TOKEN_SECRET` also work)
+   export MODAL_PROXY_TOKEN="wk-....ws-..."
 
-   # Used by Miles (`id.secret` or `id:secret` both work)
-   export MILES_ROLLOUT_EXTERNAL_API_KEY="${MODAL_PROXY_TOKEN_ID}.${MODAL_PROXY_TOKEN_SECRET}"
+   # Used by Miles (`wk-<id>.ws-<secret>` or `wk-<id>:ws-<secret>` both work)
+   export MILES_ROLLOUT_EXTERNAL_API_KEY="$MODAL_PROXY_TOKEN"
    ```
 3. Quick sanity check once a run is deployed:
    ```bash
-   curl -H "Modal-Key: $MODAL_PROXY_TOKEN_ID" \
-        -H "Modal-Secret: $MODAL_PROXY_TOKEN_SECRET" \
+   curl -H "Authorization: Bearer $MODAL_PROXY_TOKEN" \
         https://<your-stitch-control-url>/info
    ```
 
@@ -119,7 +122,7 @@ Pass the single `run.url` to Miles via `--rollout-external-url` (Miles discovers
 
 In `modal-dojo`, disaggregated Stitch rollouts are built into `MilesRecipe`:
 
-1. Configure proxy auth once (any of: `MILES_ROLLOUT_EXTERNAL_API_KEY` env var, `~/.modal-dojo.toml` `[proxy_auth]`, or a Modal workspace secret named `stitch-proxy-auth`).
+1. Configure proxy auth once via `modal-dojo set-proxy-auth` (stored in `~/.modal-dojo.toml`), or export `MODAL_PROXY_TOKEN` / `MILES_ROLLOUT_EXTERNAL_API_KEY` (`wk-<id>.ws-<secret>`).
 2. Set `colocate = False` and `stitch = True` on your recipe (see `Qwen3_8_27B_Miles_LoRA_Recipe` in `modal-dojo`):
    ```python
    class MyRecipe(MilesRecipe):

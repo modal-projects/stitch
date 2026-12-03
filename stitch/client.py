@@ -30,38 +30,42 @@ class AdapterRejectedError(StitchError):
     """HTTP 422 rejection from the control service (adapter or version failed on engines)."""
 
 
+def _auth_headers_from_pair(key: str, secret: str) -> dict[str, str]:
+    return {
+        "Modal-Key": key,
+        "Modal-Secret": secret,
+        "Authorization": f"Bearer {key}.{secret}",
+    }
+
+
+def _auth_headers_from_token(token: str) -> dict[str, str]:
+    for sep in (".", ":"):
+        if sep in token:
+            parsed_key, parsed_secret = token.split(sep, 1)
+            if parsed_key and parsed_secret:
+                return _auth_headers_from_pair(parsed_key, parsed_secret)
+    return {"Authorization": f"Bearer {token}"}
+
+
 def _resolve_auth_headers(
     proxy_key: str | None, proxy_secret: str | None
 ) -> dict[str, str]:
     if (proxy_key is None) != (proxy_secret is None):
         raise ValueError("proxy_key and proxy_secret must both be set")
-    key = (
-        proxy_key
-        or os.environ.get("MODAL_PROXY_TOKEN_ID")
-        or os.environ.get("MODAL_KEY")
-    )
-    secret = (
-        proxy_secret
-        or os.environ.get("MODAL_PROXY_TOKEN_SECRET")
-        or os.environ.get("MODAL_SECRET")
-    )
-    if key and secret:
-        return {
-            "Modal-Key": key,
-            "Modal-Secret": secret,
-            "Authorization": f"Bearer {key}.{secret}",
-        }
+    if proxy_key and proxy_secret:
+        return _auth_headers_from_pair(proxy_key, proxy_secret)
+    if token := os.environ.get("MODAL_PROXY_TOKEN"):
+        return _auth_headers_from_token(token)
+    for key_var, secret_var in (
+        ("MODAL_PROXY_TOKEN_ID", "MODAL_PROXY_TOKEN_SECRET"),
+        ("MODAL_KEY", "MODAL_SECRET"),
+    ):
+        key = os.environ.get(key_var)
+        secret = os.environ.get(secret_var)
+        if key and secret:
+            return _auth_headers_from_pair(key, secret)
     if token := os.environ.get("MILES_ROLLOUT_EXTERNAL_API_KEY"):
-        for sep in (":", "."):
-            if sep in token:
-                parsed_key, parsed_secret = token.split(sep, 1)
-                if parsed_key and parsed_secret:
-                    return {
-                        "Modal-Key": parsed_key,
-                        "Modal-Secret": parsed_secret,
-                        "Authorization": f"Bearer {parsed_key}.{parsed_secret}",
-                    }
-        return {"Authorization": f"Bearer {token}"}
+        return _auth_headers_from_token(token)
     return {}
 
 
