@@ -124,7 +124,7 @@ MUSE_SPARK_BF16_ENGINE = (
 _GLM5_ENGINE = (
     "--moe-dense-tp-size 1 "
     "--enable-dp-lm-head --enable-fp32-lm-head --disable-shared-experts-fusion "
-    "--attention-backend nsa --dsa-decode-backend flashmla_kv --dsa-prefill-backend flashmla_sparse "
+    "--attention-backend dsa --dsa-decode-backend flashmla_kv --dsa-prefill-backend flashmla_sparse "
     "--kv-cache-dtype fp8_e4m3 --page-size 64 "
     "--cuda-graph-max-bs-decode 256 --max-running-requests 512 --chunked-prefill-size 8192 "
     "--watchdog-timeout 3600 "
