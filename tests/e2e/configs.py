@@ -52,6 +52,22 @@ DSV41_ENV = {
     "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "0",
     "SGLANG_OPT_FUSE_WQA_WKV": "0",
 }
+# Online updates refuse the TP-sharded K3 MoE front (it keeps a copy of router/latent rows),
+# and KDA 1-token /health generation JIT-compiles per DP rank slower than the router's 5s timeout.
+KIMI_K3_NVFP4_ENV = DSV41_NVFP4_ENV | {
+    "SGLANG_K3_SHARDED_MOE": "0",
+    "SGLANG_K3_AR_FUSION": "0",
+    "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "0",
+}
+_KIMI_K3_SERVE = (
+    "--trust-remote-code --mem-fraction-static 0.65 --max-running-requests 64 "
+    "--max-mamba-cache-size 256 --cuda-graph-bs-decode 1 2 4 8 16 "
+    "--disable-shared-experts-fusion "
+)
+KIMI_K3_NVFP4_ENGINE = (
+    "--enable-dp-lm-head --quantization modelopt_fp4 --moe-runner-backend flashinfer_cutedsl "
+    + _KIMI_K3_SERVE
+)
 _DSV41_FULL_PREFILL = "--no-enable-decoder-swa-bounded-replay "
 DSV41_NVFP4_ENGINE = (
     "--enable-dp-lm-head --quantization modelopt_fp4 --moe-runner-backend flashinfer_cutedsl "
@@ -107,6 +123,19 @@ _GLM53_FLASH_TRAIN = (
     "--micro-batch-size 1 --max-tokens-per-gpu 8192 "
     "--attention-dropout 0.0 --hidden-dropout 0.0 --attention-softmax-in-fp32 "
     "--accumulate-allreduce-grads-in-fp32 --use-precision-aware-optimizer " + _CPU_ADAM
+)
+_KIMI_K3_TRAIN = (
+    "--megatron-to-hf-mode raw --model-name kimi_k3 "
+    "--tensor-model-parallel-size 4 --sequence-parallel --pipeline-model-parallel-size 1 "
+    "--context-parallel-size 1 --expert-model-parallel-size 4 --expert-tensor-parallel-size 1 "
+    "--recompute-granularity full --recompute-method uniform --recompute-num-layers 1 "
+    "--use-dynamic-batch-size --max-tokens-per-gpu 512 --log-probs-chunk-size 512 "
+    "--bf16 --attention-dropout 0.0 --hidden-dropout 0.0 "
+    "--accumulate-allreduce-grads-in-fp32 --use-precision-aware-optimizer "
+    "--use-distributed-optimizer --no-check-for-nan-in-loss-and-grad "
+    "--extra-high-precision-layers-hf .shared_experts. "
+    "--extra-high-precision-layers-megatron .shared_experts.linear_fc1 .shared_experts.linear_fc2 "
+    + _CPU_ADAM
 )
 
 
@@ -224,6 +253,15 @@ CONFIGS: dict[str, Config] = {
         engine_args=dp_attention(4) + DSV41_NVFP4_ENGINE + "--mem-fraction-static 0.7 ",
         env=DSV41_ENV | DSV41_NVFP4_ENV,
     ),
+    "kimi-k3-cut-nvfp4": Config(
+        gpu="B200",
+        rollout_checkpoint="kimi-k3-4layer-64experts-nvfp4",
+        trainer_checkpoint="kimi-k3-4layer-64experts_torch_dist",
+        megatron_model_type="kimi-k3-4layer-64experts",
+        train_args=_KIMI_K3_TRAIN,
+        engine_args=dp_attention(4) + KIMI_K3_NVFP4_ENGINE,
+        env=KIMI_K3_NVFP4_ENV,
+    ),
     "glm5.3-flash-cut-nvfp4": Config(
         gpu="B200",
         rollout_checkpoint="glm5-3-flash-cut5-nvfp4",
@@ -328,6 +366,10 @@ CONFIGS |= {
         CONFIGS["muse-spark-cut-bf16"],
         train_args=_MUSE_SPARK_TRAIN + _MERGED_LORA,
     ),
+    "kimi-k3-cut-nvfp4-merged-lora": replace(
+        CONFIGS["kimi-k3-cut-nvfp4"],
+        train_args=_KIMI_K3_TRAIN + _MERGED_LORA,
+    ),
 }
 
 _EXPERT_LORA = _LORA + "--experts-shared-outer-loras "
@@ -357,6 +399,10 @@ _GLM53_FLASH_LORA_TARGETS = (
 )
 _DSV41_LORA_TARGETS = (
     "attn.wq_a attn.wq_b attn.wkv attn.wo_a attn.wo_b experts.w1 experts.w2 experts.w3"
+)
+_KIMI_K3_LORA_TARGETS = (
+    "o_proj q_a_proj kv_a_proj_with_mqa gate_proj up_proj down_proj "
+    "block_sparse_moe.experts.w1 block_sparse_moe.experts.w2 block_sparse_moe.experts.w3"
 )
 
 CONFIGS["qwen3.6-35b-a3b-bf16-node-lora"] = replace(
@@ -425,4 +471,14 @@ CONFIGS["dsv4.1-cut-bf16-lora-dp4"] = replace(
     "--mem-fraction-static 0.7 "
     + _DSV41_FULL_PREFILL
     + _lora_engine(2, targets=_DSV41_LORA_TARGETS),
+)
+# Kimi-K3 non-merged LoRA serves the same NVFP4 checkpoint on the Marlin MoE runner.
+CONFIGS["kimi-k3-cut-nvfp4-lora"] = replace(
+    CONFIGS["kimi-k3-cut-nvfp4"],
+    train_args=_KIMI_K3_TRAIN + _EXPERT_LORA,
+    engine_args="--tp-size 4 --ep-size 1 --quantization modelopt_fp4 --moe-runner-backend marlin "
+    + _KIMI_K3_SERVE
+    + _lora_engine(2, targets=_KIMI_K3_LORA_TARGETS),
+    env={"SGLANG_K3_AR_FUSION": "0"},
+    served_lora=True,
 )
