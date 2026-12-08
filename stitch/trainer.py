@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import queue
 import secrets
 import shutil
 import threading
@@ -13,6 +14,7 @@ from pathlib import Path
 import modal
 
 from stitch.control import ADAPTER_MODES
+from stitch.engine import _copy_tree_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +22,31 @@ _adapters_lock = threading.Lock()
 _last_adapters_commit_started = 0.0
 _uploaded_versions: deque[str] = deque()
 _DEFAULT_VERSIONS_KEEP = 8
+_prune_queue: queue.Queue[tuple[object, str]] = queue.Queue()
+_prune_worker_lock = threading.Lock()
+_prune_worker: threading.Thread | None = None
+
+
+def _prune_loop() -> None:
+    while True:
+        volume, stale = _prune_queue.get()
+        try:
+            volume.remove_file(stale, recursive=True)
+        except Exception as err:
+            logger.warning("failed to prune stale version %s: %s", stale, err)
+        finally:
+            _prune_queue.task_done()
+
+
+def _enqueue_prune(volume: object, stale: str) -> None:
+    global _prune_worker
+    _prune_queue.put((volume, stale))
+    with _prune_worker_lock:
+        if _prune_worker is None or not _prune_worker.is_alive():
+            _prune_worker = threading.Thread(
+                target=_prune_loop, name="stitch-version-pruner", daemon=True
+            )
+            _prune_worker.start()
 
 
 def commit_versions(args, version_dir: str, rollout_engines) -> None:
@@ -49,10 +76,7 @@ def upload_versions(args, version_dir: str, rollout_engines) -> None:
             _uploaded_versions.append(remote_dir)
         while len(_uploaded_versions) > keep:
             stale = _uploaded_versions.popleft()
-            try:
-                volume.remove_file(stale, recursive=True)
-            except Exception as err:
-                logger.warning("failed to prune stale version %s: %s", stale, err)
+            _enqueue_prune(volume, stale)
 
 
 def _latest_mtime(path: Path) -> float:
@@ -149,7 +173,7 @@ def stage_adapter_dir(
     tag = secrets.token_hex(4)
     staging = sw / f".staging-{os.getpid()}-{tag}"
     try:
-        shutil.copytree(src, staging, symlinks=False)
+        _copy_tree_parallel(src, staging)
         (staging / "version.json").write_text(
             json.dumps({"version": version, "adapter": adapter_id})
         )

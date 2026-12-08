@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -85,6 +86,7 @@ def test_upload_versions_prunes_older_remote_dirs_beyond_keep_window(
         (d / "adapter_config.json").write_text("{}")
         upload_versions(None, str(d), [])
 
+    trainer._prune_queue.join()
     assert [call.args for call in vol.remove_file.call_args_list] == [
         ("runs/r1/adapters/v0",),
         ("runs/r1/adapters/v1",),
@@ -92,6 +94,63 @@ def test_upload_versions_prunes_older_remote_dirs_beyond_keep_window(
     assert all(
         call.kwargs == {"recursive": True} for call in vol.remove_file.call_args_list
     )
+
+
+def test_upload_versions_prunes_asynchronously_off_caller_thread(monkeypatch, tmp_path):
+    caller_tid = threading.get_ident()
+    first_started = threading.Event()
+    gate = threading.Event()
+    pruned: list[tuple[str, int]] = []
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+
+    def slow_remove(path: str, *, recursive: bool = False) -> None:
+        nonlocal active, max_active
+        assert recursive is True
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            if path.endswith("/v0"):
+                first_started.set()
+                assert gate.wait(timeout=5.0)
+                raise RuntimeError("transient volume error")
+            pruned.append((path, threading.get_ident()))
+        finally:
+            with lock:
+                active -= 1
+
+    batch = MagicMock()
+    batch.__enter__.return_value = batch
+    vol = MagicMock()
+    vol.batch_upload.return_value = batch
+    vol.remove_file.side_effect = slow_remove
+    monkeypatch.setattr("stitch.trainer.modal.Volume.from_name", lambda name: vol)
+    monkeypatch.setenv("STITCH_VERSIONS_VOLUME", "stitch-adapters-tests")
+    monkeypatch.setenv("STITCH_VERSIONS_PREFIX", "runs/r1/adapters")
+    monkeypatch.setenv("STITCH_VERSIONS_KEEP", "2")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    trainer._uploaded_versions.clear()
+
+    # All 4 uploads return immediately without blocking on the gated remove_file.
+    for step in range(4):
+        d = tmp_path / f"v{step}"
+        d.mkdir()
+        (d / "adapter_config.json").write_text("{}")
+        upload_versions(None, str(d), [])
+
+    assert first_started.wait(timeout=5.0)
+    # v1 has not run yet because the worker is single-threaded and blocked on v0.
+    assert pruned == []
+    gate.set()
+    trainer._prune_queue.join()
+
+    # Even after v0 raised, the serialized worker continued and pruned v1 on a background thread.
+    assert len(pruned) == 1
+    assert pruned[0][0] == "runs/r1/adapters/v1"
+    assert pruned[0][1] != caller_tid
+    assert max_active == 1
 
 
 def test_commit_adapters_coalesces_and_covers_link_switches(monkeypatch, tmp_path):

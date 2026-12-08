@@ -1,11 +1,13 @@
 import json
 import os
+import stat
+import threading
 import urllib.error
 from pathlib import Path
 
 import pytest
 
-from stitch.engine import AdapterStage, EngineContainer
+from stitch.engine import AdapterStage, EngineContainer, _copy_tree_parallel
 from stitch.sglang import SGLangError
 
 
@@ -331,3 +333,136 @@ def test_engine_container_forwards_gpu_on_open_and_listen(tmp_path):
     with pytest.raises(RuntimeError, match="done"):
         container.listen()
     assert control.next_gpus == ["NVIDIA B300 SXM6 AC"]
+
+
+def test_copy_tree_parallel_files_subdirs_modes_and_fd_cleanup(monkeypatch, tmp_path):
+    src = tmp_path / "src"
+    (src / "nested" / "deep").mkdir(parents=True)
+    (src / "empty_dir").mkdir()
+
+    # Empty file, small file, multi-chunk large file (non-multiple of chunk size), and file symlink.
+    (src / "empty.bin").write_bytes(b"")
+    small_payload = b'{"r": 16, "lora_alpha": 32}'
+    (src / "adapter_config.json").write_bytes(small_payload)
+    os.chmod(src / "adapter_config.json", 0o640)
+
+    large_payload = os.urandom(3 * 64 * 1024 + 137)
+    large_path = src / "nested" / "deep" / "adapter_model.safetensors"
+    large_path.write_bytes(large_payload)
+    os.chmod(large_path, 0o750)
+
+    target_outside = tmp_path / "linked_target.txt"
+    target_outside.write_bytes(b"dereferenced-content")
+    (src / "linked.txt").symlink_to(target_outside)
+
+    # Track every FD opened during _copy_tree_parallel and verify all are closed.
+    opened_fds: set[int] = set()
+    fd_lock = threading.Lock()
+    real_open = os.open
+    real_close = os.close
+
+    def tracked_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        with fd_lock:
+            opened_fds.add(fd)
+        return fd
+
+    def tracked_close(fd):
+        with fd_lock:
+            opened_fds.discard(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", tracked_open)
+    monkeypatch.setattr(os, "close", tracked_close)
+
+    dst = tmp_path / "dst"
+    _copy_tree_parallel(src, dst, chunk_bytes=64 * 1024, max_workers=4)
+
+    assert opened_fds == set()
+    assert (dst / "empty_dir").is_dir()
+    assert (dst / "empty.bin").read_bytes() == b""
+    assert (dst / "adapter_config.json").read_bytes() == small_payload
+    assert stat.S_IMODE((dst / "adapter_config.json").stat().st_mode) == 0o640
+    assert (
+        dst / "nested" / "deep" / "adapter_model.safetensors"
+    ).read_bytes() == large_payload
+    assert (
+        stat.S_IMODE(
+            (dst / "nested" / "deep" / "adapter_model.safetensors").stat().st_mode
+        )
+        == 0o750
+    )
+    assert not (dst / "linked.txt").is_symlink()
+    assert (dst / "linked.txt").read_bytes() == b"dereferenced-content"
+
+    # Error mid-copy still closes every opened FD cleanly.
+    def failing_pread(fd, n, off):
+        raise OSError("injected read error")
+
+    monkeypatch.setattr(os, "pread", failing_pread)
+    with pytest.raises(OSError, match="injected read error"):
+        _copy_tree_parallel(
+            src, tmp_path / "dst_fail", chunk_bytes=64 * 1024, max_workers=4
+        )
+    assert opened_fds == set()
+
+
+def test_adapter_stage_sync_runs_concurrently_and_preserves_error_semantics(tmp_path):
+    vol_root = tmp_path / "vol"
+    local_root = tmp_path / "local"
+    stage = AdapterStage(local_root, vol_root, lambda: None)
+
+    for name in ("m1", "m2", "bad422"):
+        _write_in_place_adapter(vol_root, name, "c1", 1)
+
+    # Barrier(2) proves m1 and m2 execute update_lora concurrently (serial execution would timeout).
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    class _ConcurrentEngine(_FakeEngine):
+        def update_lora(
+            self, lora_name: str, lora_path: str, weight_version: str
+        ) -> dict:
+            if lora_name in ("m1/sampler_weights/latest", "m2/sampler_weights/latest"):
+                barrier.wait()
+            return super().update_lora(lora_name, lora_path, weight_version)
+
+    engine = _ConcurrentEngine()
+    engine.reject_lora["bad422/sampler_weights/latest"] = SGLangError(
+        "invalid lora rank", status=422
+    )
+
+    errors = stage.sync(None, "in_place", engine)
+    assert errors == {"bad422/sampler_weights/latest": "invalid lora rank"}
+    assert sorted(name for name, _, _ in engine.lora_updates) == [
+        "m1/sampler_weights/latest",
+        "m2/sampler_weights/latest",
+    ]
+    assert sorted(stage._staged_dirs) == [
+        "m1/sampler_weights/latest",
+        "m2/sampler_weights/latest",
+    ]
+
+    # Fatal HTTP 500 during multi-adapter sync propagates out of the worker pool.
+    _write_in_place_adapter(vol_root, "m3", "c1", 1)
+    _write_in_place_adapter(vol_root, "m4", "c1", 1)
+    fatal_engine = _FakeEngine()
+    fatal_engine.reject_lora["m4/sampler_weights/latest"] = SGLangError(
+        "engine crash", status=500
+    )
+    with pytest.raises(SGLangError, match="engine crash"):
+        stage.sync(
+            ["m3/sampler_weights/latest", "m4/sampler_weights/latest"],
+            "in_place",
+            fatal_engine,
+        )
+
+    # Fatal URLError during multi-adapter sync also propagates.
+    fatal_engine.reject_lora["m4/sampler_weights/latest"] = urllib.error.URLError(
+        "connection reset"
+    )
+    with pytest.raises(urllib.error.URLError, match="connection reset"):
+        stage.sync(
+            ["m3/sampler_weights/latest", "m4/sampler_weights/latest"],
+            "in_place",
+            fatal_engine,
+        )

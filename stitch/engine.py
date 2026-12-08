@@ -5,10 +5,12 @@ import json
 import logging
 import os
 import shutil
+import stat
 import threading
 import time
 import urllib.error
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Protocol
 
@@ -18,6 +20,115 @@ from stitch.control import Clocks
 from stitch.sglang import SGLangError
 
 logger = logging.getLogger(__name__)
+
+
+def _copy_chunk(src_fd: int, dst_fd: int, offset: int, length: int) -> None:
+    remaining = length
+    pos = offset
+    while remaining > 0:
+        data = os.pread(src_fd, remaining, pos)
+        if not data:
+            raise OSError(
+                f"unexpected EOF at offset {pos} (expected {remaining} more bytes)"
+            )
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.pwrite(dst_fd, view[written:], pos + written)
+            if n <= 0:
+                raise OSError(f"short pwrite at offset {pos + written}")
+            written += n
+        pos += len(data)
+        remaining -= len(data)
+
+
+def _copy_small_file(src_file: Path, dst_file: Path, size: int, mode: int) -> None:
+    src_fd = os.open(src_file, os.O_RDONLY)
+    dst_fd = -1
+    try:
+        dst_fd = os.open(dst_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode | 0o200)
+        if size > 0:
+            _copy_chunk(src_fd, dst_fd, 0, size)
+        os.fchmod(dst_fd, mode)
+    finally:
+        if dst_fd >= 0:
+            os.close(dst_fd)
+        os.close(src_fd)
+
+
+def _copy_tree_parallel(
+    src: Path,
+    dst: Path,
+    *,
+    chunk_bytes: int = 4 << 20,
+    max_workers: int = 16,
+) -> None:
+    """Copies directory `src` into `dst` using parallel `os.pread`/`os.pwrite` chunks.
+
+    Closes every source and destination FD before returning so Modal Volume v2 `reload()`
+    never sees lingering open descriptors.
+    """
+    src = Path(src)
+    dst = Path(dst)
+    if not src.is_dir():
+        raise FileNotFoundError(f"source directory does not exist: {src}")
+    dst.mkdir(parents=True, exist_ok=True)
+
+    small_files: list[tuple[Path, Path, int, int]] = []
+    large_files: list[tuple[Path, Path, int, int]] = []
+    for dirpath, _dirnames, filenames in os.walk(src, followlinks=False):
+        rel_dir = os.path.relpath(dirpath, src)
+        dst_dir = dst if rel_dir == "." else dst / rel_dir
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for filename in filenames:
+            src_file = Path(dirpath) / filename
+            dst_file = dst_dir / filename
+            st = src_file.stat()
+            entry = (src_file, dst_file, st.st_size, stat.S_IMODE(st.st_mode))
+            if st.st_size <= chunk_bytes:
+                small_files.append(entry)
+            else:
+                large_files.append(entry)
+
+    open_fds: list[int] = []
+    tasks: list[tuple[Callable[..., None], tuple]] = [
+        (_copy_small_file, entry) for entry in small_files
+    ]
+    try:
+        for src_file, dst_file, size, mode in large_files:
+            src_fd = os.open(src_file, os.O_RDONLY)
+            open_fds.append(src_fd)
+            dst_fd = os.open(
+                dst_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode | 0o200
+            )
+            open_fds.append(dst_fd)
+            os.ftruncate(dst_fd, size)
+            os.fchmod(dst_fd, mode)
+            for off in range(0, size, chunk_bytes):
+                tasks.append(
+                    (_copy_chunk, (src_fd, dst_fd, off, min(chunk_bytes, size - off)))
+                )
+
+        if not tasks:
+            return
+        if len(tasks) == 1:
+            fn, args = tasks[0]
+            fn(*args)
+            return
+
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(tasks))) as pool:
+            futures = [pool.submit(fn, *args) for fn, args in tasks]
+            try:
+                for fut in futures:
+                    fut.result()
+            except BaseException:
+                for fut in futures:
+                    fut.cancel()
+                raise
+    finally:
+        for fd in open_fds:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 class Engine(Protocol):
@@ -69,6 +180,28 @@ class AdapterStage:
         self.reload = reload
         # In place: lora_name -> currently staged local immutable directory path.
         self._staged_dirs: dict[str, Path] = {}
+        self._lock = threading.Lock()
+
+    def _sync_one(self, rel: str, mode: str, engine: Engine) -> str | None:
+        try:
+            if mode == "in_place":
+                self._sync_in_place(rel, engine)
+            else:
+                self._sync_snapshot(rel)
+        except urllib.error.URLError:
+            # SGLang itself is unreachable/dead: let the container exit and be replaced.
+            raise
+        except SGLangError as error:
+            if error.status is None or error.status >= 500:
+                # 5xx or internal SGLang failure blames the engine so it exits and is replaced.
+                raise
+            logger.warning("adapter %s rejected by SGLang: %s", rel, error)
+            return str(error)
+        except (OSError, ValueError, KeyError) as error:
+            # Local adapter errors (missing files, broken symlink, corrupt version.json) stay isolated.
+            logger.warning("adapter %s failed to stage: %s", rel, error)
+            return str(error)
+        return None
 
     def sync(
         self, hints: list[str] | None, mode: str, engine: Engine
@@ -78,25 +211,26 @@ class AdapterStage:
         self.local_root.mkdir(parents=True, exist_ok=True)
         targets = self._targets(hints, mode)
         errors: dict[str, str] = {}
-        for rel in targets:
+        if len(targets) <= 1:
+            for rel in targets:
+                err = self._sync_one(rel, mode, engine)
+                if err is not None:
+                    errors[rel] = err
+            return errors
+
+        with ThreadPoolExecutor(max_workers=min(len(targets), 4)) as pool:
+            futures = [
+                (rel, pool.submit(self._sync_one, rel, mode, engine)) for rel in targets
+            ]
             try:
-                if mode == "in_place":
-                    self._sync_in_place(rel, engine)
-                else:
-                    self._sync_snapshot(rel)
-            except urllib.error.URLError:
-                # SGLang itself is unreachable/dead: let the container exit and be replaced.
+                for rel, fut in futures:
+                    err = fut.result()
+                    if err is not None:
+                        errors[rel] = err
+            except BaseException:
+                for _, fut in futures:
+                    fut.cancel()
                 raise
-            except SGLangError as error:
-                if error.status is None or error.status >= 500:
-                    # 5xx or internal SGLang failure blames the engine so it exits and is replaced.
-                    raise
-                logger.warning("adapter %s rejected by SGLang: %s", rel, error)
-                errors[rel] = str(error)
-            except (OSError, ValueError, KeyError) as error:
-                # Local adapter errors (missing files, broken symlink, corrupt version.json) stay isolated.
-                logger.warning("adapter %s failed to stage: %s", rel, error)
-                errors[rel] = str(error)
         return errors
 
     def _targets(self, hints: list[str] | None, mode: str) -> list[str]:
@@ -121,7 +255,9 @@ class AdapterStage:
                 if link.is_symlink() or link.is_dir():
                     found.append(link.relative_to(self.volume_root).as_posix())
             # Also clean up any adapter staged locally that was deleted while Control restarted.
-            for existing in list(self._staged_dirs):
+            with self._lock:
+                staged_keys = list(self._staged_dirs)
+            for existing in staged_keys:
                 if existing not in found:
                     found.append(existing)
         else:
@@ -135,7 +271,8 @@ class AdapterStage:
     def _sync_in_place(self, rel: str, engine: Engine) -> None:
         src_link = self.volume_root / rel
         if not src_link.exists() and not src_link.is_symlink():
-            old_dir = self._staged_dirs.pop(rel, None)
+            with self._lock:
+                old_dir = self._staged_dirs.pop(rel, None)
             if old_dir is not None:
                 engine.unload_lora(rel)
                 if old_dir.exists():
@@ -158,8 +295,9 @@ class AdapterStage:
         weight_version = str(json.loads(version_file.read_text())["version"])
 
         engine.update_lora(rel, str(local_dir), weight_version)
-        old_dir = self._staged_dirs.get(rel)
-        self._staged_dirs[rel] = local_dir
+        with self._lock:
+            old_dir = self._staged_dirs.get(rel)
+            self._staged_dirs[rel] = local_dir
         if old_dir is not None and old_dir != local_dir and old_dir.exists():
             shutil.rmtree(old_dir, ignore_errors=True)
 
@@ -180,10 +318,16 @@ class AdapterStage:
         if dst.is_dir():
             return
         dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.with_name(f".staging-{dst.name}-{os.getpid()}")
+        tmp = dst.with_name(
+            f".staging-{dst.name}-{os.getpid()}-{threading.get_ident()}"
+        )
         if tmp.exists():
             shutil.rmtree(tmp, ignore_errors=True)
-        shutil.copytree(src, tmp, symlinks=False)
+        try:
+            _copy_tree_parallel(src, tmp)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
         try:
             os.replace(tmp, dst)
         except OSError:
