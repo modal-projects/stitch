@@ -15,7 +15,7 @@ from stitch.sglang import SGLangConfig
 def _config(**overrides) -> RunConfig:
     base = dict(
         run_id="r1",
-        image="radixark/miles:dev-202612040546",
+        image="radixark/miles:dev-202612082207",
         volumes={"/checkpoints": "miles-checkpoints", "/versions": "gpu-delta-tests"},
         checkpoint="/checkpoints/qwen3-6-35b-a3b-release-nvfp4-miles",
         versions="/versions/r1",

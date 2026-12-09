@@ -35,7 +35,7 @@ MILES_BRANCH = os.environ.get("MILES_BRANCH", "stitch")
 SGLANG_SOURCE = os.environ.get("SGLANG_SOURCE")
 MILES_SOURCE = os.environ.get("MILES_SOURCE")
 
-MILES_IMAGE = os.environ.get("MILES_IMAGE", "radixark/miles:dev-202612040546")
+MILES_IMAGE = os.environ.get("MILES_IMAGE", "radixark/miles:dev-202612082207")
 MILES, MILES_OVERLAY = "/root/miles", "/root/miles-overlay"
 MILES_DIRS = ("miles", "miles_plugins", "scripts", "tools")
 MEGATRON_PATH = "/root/Megatron-LM"
