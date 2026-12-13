@@ -1,13 +1,14 @@
-"""Stitch Multi-LoRA E2E: concurrent tenants, per-tenant fault isolation, deletes, late-join, and byte-exact parity.
+"""Stitch Multi-LoRA E2E: concurrent inflight + snapshot adapters, fault isolation, deletes, late-join, and parity.
 
-Deploys a real multi-engine Stitch RunConfig(adapters=...) on Modal Volume v2 without setting any
-mode flag in Stitch (the trainer/driver declares mode='in_place' on /start and /adapters) and verifies:
-  1. Multi-tenant in_place updates with independent per-token weight_version tracking
-  2. Shared-system-prompt routing probe across multiple Stitch engines
-  3. Per-tenant fault isolation (rank-exceeding adapter returns HTTP 422 without killing any engine)
-  4. Adapter delete / unload across all engines
-  5. Mid-run late-joining engine catching up via full Volume scan
-  6. Byte-exact multi-rank LoRA slot parity across every engine (including the late joiner)
+Deploys a real multi-engine Stitch RunConfig(adapters=...) on Modal Volume v2 using the unified
+mode-free `kind="adapters"` pool and verifies:
+  1. Multi-tenant inflight updates (`lora_name` + `weight_version`) with independent version tracking
+  2. Simultaneous snapshot staging (`lora_name=None`, symlink -> `.name.cid` physical path) on the same pool
+  3. Shared-system-prompt routing probe across multiple Stitch engines
+  4. Per-tenant fault isolation (rank-exceeding adapter returns HTTP 422 without killing any engine)
+  5. Adapter withdraw / unload across all engines
+  6. Mid-run late-joining engine catching up on both persisted `inflight_adapters` and Volume snapshots
+  7. Byte-exact multi-rank LoRA slot parity across every engine (including the late joiner)
 
 Usage:
     MODAL_ENVIRONMENT=nan-dev uv run modal run tests/e2e/multi_lora_endpoint.py --config qwen3.6-35b-a3b-bf16
@@ -195,37 +196,49 @@ def _http_json(
         return err.code, parsed
 
 
-def _write_tenant_link(
+def _write_physical_adapter(
     adapters_root: Path,
     model_id: str,
-    commit_tag: str,
-    version: int,
+    dir_name: str,
     src_dir: Path,
 ) -> Path:
     sw = adapters_root / model_id / "sampler_weights"
-    target_dir = sw / f".latest.{commit_tag}"
+    target_dir = sw / dir_name
     if target_dir.exists():
         shutil.rmtree(target_dir)
     shutil.copytree(src_dir, target_dir)
-    (target_dir / "version.json").write_text(json.dumps({"version": version}))
+    return target_dir
+
+
+def _write_snapshot_symlink(
+    adapters_root: Path,
+    model_id: str,
+    snap_name: str,
+    commit_tag: str,
+    src_dir: Path,
+) -> tuple[Path, Path]:
+    sw = adapters_root / model_id / "sampler_weights"
+    target_dir = _write_physical_adapter(
+        adapters_root, model_id, f".{snap_name}.{commit_tag}", src_dir
+    )
     tmp = sw / f".staging-{commit_tag}"
     if tmp.is_symlink():
         tmp.unlink()
     tmp.symlink_to(target_dir.name)
-    link = sw / "latest"
+    link = sw / snap_name
     os.replace(tmp, link)
-    return link
+    return link, target_dir
 
 
 def _drive(config_name: str, run_id: str, stitch_run: dict) -> dict:
+    from stitch.client import AdapterRejectedError, StitchClient
     from stitch.trainer import commit_adapters
 
     spec = E2E_CONFIGS[config_name]
     control_url = stitch_run["control_url"].rstrip("/")
-    info_code, info_body = _http_json(f"{control_url}/info")
-    assert info_code == 200 and info_body.get("inference_url"), (
-        f"GET /info failed: {info_code} {info_body}"
-    )
+    client = StitchClient(control_url)
+    info_body = client.info()
+    assert info_body.get("inference_url"), f"GET /info failed: {info_body}"
     generate_url = info_body["inference_url"].rstrip("/")
     app_name = stitch_run["app_name"]
     adapters_root = Path(ADAPTERS_MOUNT) / run_id
@@ -265,22 +278,15 @@ def _drive(config_name: str, run_id: str, stitch_run: dict) -> dict:
         version_dirs.append(vdir)
 
     result: dict = {"config": config_name, "run_id": run_id}
-    # 1. Trainer starts Control at base weights (-1) and declares mode="in_place".
-    code, started = _http_json(
-        f"{control_url}/start",
-        {"version": -1, "publication": {"kind": "adapters", "mode": "in_place"}},
-    )
-    assert code == 200, f"/start failed: {code} {started}"
+    # 1. Trainer starts Control at base weights (-1) with unified kind="adapters" (no mode field).
+    started = client.start(-1, kind="adapters")
     start_id = started["start_id"]
     result["start_id"] = start_id
 
     # Wait until initial engines open at version -1.
     deadline = time.monotonic() + 1800
     while True:
-        code, st = _http_json(
-            f"{control_url}/status?start=-1&start_id={start_id}&head=-1"
-        )
-        assert code == 200, f"/status failed: {code} {st}"
+        st = client.status(start=-1, start_id=start_id, head=-1)
         if st["serving"].get("-1", 0) >= spec.engines:
             break
         if time.monotonic() > deadline:
@@ -293,69 +299,87 @@ def _drive(config_name: str, run_id: str, stitch_run: dict) -> dict:
     )
     result["initial_serving"] = st["serving"]
 
-    # 2. Publish 4 tenants at v1 and commit on Volume v2.
+    # 2. Publish 4 inflight tenants at v1 and commit on Volume v2.
     t0 = time.monotonic()
-    links = [
-        _write_tenant_link(adapters_root, f"t{i}", "c1", 1, version_dirs[0])
+    v1_dirs = [
+        _write_physical_adapter(adapters_root, f"t{i}", ".v1.c1", version_dirs[0])
         for i in range(4)
     ]
-    commit_adapters(None, str(links[-1]), [])
+    commit_adapters(None, str(v1_dirs[-1]), [])
     pub_v1 = []
-    for link in links:
-        c, rep = _http_json(
-            f"{control_url}/adapters",
-            {
-                "path": str(link),
-                "mode": "in_place",
-                "withdrawn": False,
-                "start": -1,
-                "start_id": start_id,
-            },
+    for i, pdir in enumerate(v1_dirs):
+        rep = client.publish_adapter(
+            path=str(pdir),
+            lora_name=f"t{i}@@inflight",
+            weight_version="1",
+            start=-1,
+            start_id=start_id,
         )
-        assert c == 200, f"/adapters v1 failed: {c} {rep}"
         pub_v1.append(rep)
     result["publish_4_tenants_v1_s"] = round(time.monotonic() - t0, 3)
 
-    # Sample all 4 tenants and verify weight_version == "1".
+    # Sample helper supporting both inflight lora_name and snapshot lora_backfill_paths.
     def _sample(
-        lora_name: str, input_ids: list[int], routing_key: str | None = None
+        lora_name: str,
+        input_ids: list[int],
+        routing_key: str | None = None,
+        backfill_paths: dict[str, str] | None = None,
     ) -> dict:
         hdrs = {"X-SMG-Routing-Key": routing_key} if routing_key else None
+        body: dict = {
+            "input_ids": input_ids,
+            "lora_path": lora_name,
+            "sampling_params": {"temperature": 0.0, "max_new_tokens": 16},
+        }
+        if backfill_paths is not None:
+            body["lora_backfill_paths"] = backfill_paths
         c, rep = _http_json(
             f"{generate_url}/generate",
-            {
-                "input_ids": input_ids,
-                "lora_path": lora_name,
-                "sampling_params": {"temperature": 0.0, "max_new_tokens": 16},
-            },
+            body,
             headers=hdrs,
         )
         assert c == 200, f"/generate {lora_name} failed: {c} {rep}"
         return rep
 
     for i in range(4):
-        rep = _sample(f"t{i}/sampler_weights/latest", [100 + i] * 64)
+        rep = _sample(f"t{i}@@inflight", [100 + i] * 64)
         assert rep["meta_info"]["weight_version"] == "1", rep["meta_info"]
 
+    # 2b. Stage a snapshot adapter (symlink -> .snap1.c1 physical path) on the SAME pool!
+    snap_link, snap_phys = _write_snapshot_symlink(
+        adapters_root, "snap_t", "snap1", "c1", version_dirs[0]
+    )
+    commit_adapters(None, str(snap_link), [])
+    snap_rep = client.publish_adapter(
+        path=str(snap_link),
+        start=-1,
+        start_id=start_id,
+    )
+    assert snap_rep["lora_name"] is None
+    snap_lora_id = "snap_t/sampler_weights/snap1"
+    snap_gen = _sample(
+        snap_lora_id,
+        [150] * 64,
+        backfill_paths={snap_lora_id: str(snap_phys)},
+    )
+    assert snap_gen["meta_info"]["completion_tokens"] > 0
+    result["snapshot_on_same_pool"] = {"seq": snap_rep["seq"], "path": str(snap_phys)}
+
     # 3. Update ONLY t0 and t1 to v2; verify t0/t1 report "2" while t2/t3 remain "1".
-    link0_v2 = _write_tenant_link(adapters_root, "t0", "c2", 2, version_dirs[1])
-    link1_v2 = _write_tenant_link(adapters_root, "t1", "c2", 2, version_dirs[1])
-    commit_adapters(None, str(link1_v2), [])
-    for link in (link0_v2, link1_v2):
-        c, rep = _http_json(
-            f"{control_url}/adapters",
-            {
-                "path": str(link),
-                "mode": "in_place",
-                "withdrawn": False,
-                "start": -1,
-                "start_id": start_id,
-            },
+    d0_v2 = _write_physical_adapter(adapters_root, "t0", ".v2.c2", version_dirs[1])
+    d1_v2 = _write_physical_adapter(adapters_root, "t1", ".v2.c2", version_dirs[1])
+    commit_adapters(None, str(d1_v2), [])
+    for name, pdir in (("t0@@inflight", d0_v2), ("t1@@inflight", d1_v2)):
+        client.publish_adapter(
+            path=str(pdir),
+            lora_name=name,
+            weight_version="2",
+            start=-1,
+            start_id=start_id,
         )
-        assert c == 200, f"/adapters v2 failed: {c} {rep}"
 
     v_check = {
-        f"t{i}": _sample(f"t{i}/sampler_weights/latest", [200 + i] * 64)["meta_info"][
+        f"t{i}": _sample(f"t{i}@@inflight", [200 + i] * 64)["meta_info"][
             "weight_version"
         ]
         for i in range(4)
@@ -366,37 +390,34 @@ def _drive(config_name: str, run_id: str, stitch_run: dict) -> dict:
     # 4. Shared-system-prompt routing & cross-step KV hit probe across multiple engines.
     shared_sys = [500 + (k % 300) for k in range(512)]
     kv_probe = {}
+    d0_v3: Path | None = None
     for step_idx, vdir in enumerate((version_dirs[1], version_dirs[2]), start=2):
         if step_idx == 3:
-            link0_v3 = _write_tenant_link(adapters_root, "t0", "c3", 3, vdir)
-            commit_adapters(None, str(link0_v3), [])
-            c, rep = _http_json(
-                f"{control_url}/adapters",
-                {
-                    "path": str(link0_v3),
-                    "mode": "in_place",
-                    "withdrawn": False,
-                    "start": -1,
-                    "start_id": start_id,
-                },
+            d0_v3 = _write_physical_adapter(adapters_root, "t0", ".v3.c3", vdir)
+            commit_adapters(None, str(d0_v3), [])
+            client.publish_adapter(
+                path=str(d0_v3),
+                lora_name="t0@@inflight",
+                weight_version="3",
+                start=-1,
+                start_id=start_id,
             )
-            assert c == 200, rep
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool_exec:
             futs_t0 = [
                 pool_exec.submit(
                     _sample,
-                    "t0/sampler_weights/latest",
+                    "t0@@inflight",
                     shared_sys + [900 + k for k in range(64)],
-                    "t0/sampler_weights/latest",
+                    "t0@@inflight",
                 )
                 for _ in range(4)
             ]
             futs_t1 = [
                 pool_exec.submit(
                     _sample,
-                    "t1/sampler_weights/latest",
+                    "t1@@inflight",
                     shared_sys + [900 + k for k in range(64)],
-                    "t1/sampler_weights/latest",
+                    "t1@@inflight",
                 )
                 for _ in range(4)
             ]
@@ -415,37 +436,29 @@ def _drive(config_name: str, run_id: str, stitch_run: dict) -> dict:
     result["shared_prompt_kv_probe"] = kv_probe
 
     # 5. Per-tenant fault isolation: publish rank-128 bad adapter (> --max-lora-rank 32).
-    bad_sw = adapters_root / "bad_tenant" / "sampler_weights"
-    bad_dir = bad_sw / ".latest.c1"
+    bad_dir = adapters_root / "bad_tenant" / "sampler_weights" / ".v1.c1"
     bad_dir.mkdir(parents=True)
     (bad_dir / "adapter_config.json").write_text(
         json.dumps({"r": 128, "lora_alpha": 256, "target_modules": ["q_proj"]})
     )
-    (bad_dir / "version.json").write_text(json.dumps({"version": 1}))
-    bad_link = bad_sw / "latest"
-    bad_link.symlink_to(bad_dir.name)
-    commit_adapters(None, str(bad_link), [])
-    bad_code, bad_rep = _http_json(
-        f"{control_url}/adapters",
-        {
-            "path": str(bad_link),
-            "mode": "in_place",
-            "withdrawn": False,
-            "start": -1,
-            "start_id": start_id,
-        },
-    )
-    assert bad_code == 422, (
-        f"expected HTTP 422 for bad adapter, got {bad_code} {bad_rep}"
-    )
-    # Clean up bad symlink so late-joiner full scan doesn't re-hit it.
-    bad_link.unlink()
-    commit_adapters(None, str(bad_link), [])
+    commit_adapters(None, str(bad_dir), [])
+    bad_code = None
+    try:
+        client.publish_adapter(
+            path=str(bad_dir),
+            lora_name="bad_tenant@@inflight",
+            weight_version="1",
+            start=-1,
+            start_id=start_id,
+        )
+    except AdapterRejectedError as exc:
+        bad_code = exc.status_code
+    assert bad_code == 422, f"expected HTTP 422 for bad adapter, got {bad_code}"
 
     # Verify engines are STILL healthy and t0/t1 still serve cleanly!
-    _, st_after_bad = _http_json(f"{control_url}/status")
+    st_after_bad = client.status()
     assert st_after_bad["serving"].get("-1", 0) >= spec.engines, st_after_bad
-    healthy_rep = _sample("t0/sampler_weights/latest", [300] * 64)
+    healthy_rep = _sample("t0@@inflight", [300] * 64)
     assert healthy_rep["meta_info"]["weight_version"] == "3"
     result["fault_isolation"] = {
         "bad_adapter_http_code": bad_code,
@@ -454,26 +467,18 @@ def _drive(config_name: str, run_id: str, stitch_run: dict) -> dict:
     }
 
     # 6. Delete / withdraw t3 across all engines.
-    links[3].unlink()
-    commit_adapters(None, str(links[3]), [])
-    del_code, del_rep = _http_json(
-        f"{control_url}/adapters",
-        {
-            "path": str(links[3]),
-            "mode": "in_place",
-            "withdrawn": True,
-            "start": -1,
-            "start_id": start_id,
-        },
+    del_rep = client.withdraw_adapter(
+        lora_name="t3@@inflight",
+        start=-1,
+        start_id=start_id,
     )
-    assert del_code == 200, f"withdraw t3 failed: {del_code} {del_rep}"
     result["withdraw_t3"] = del_rep
 
-    # 7. Scale up a late-joining engine (2 -> 3) and verify it catches up on live adapters!
+    # 7. Scale up a late-joining engine (2 -> 3) and verify it catches up on live inflight + snapshot!
     pool.autoscaler.update(min_containers=spec.engines + 1)
     deadline = time.monotonic() + 1800
     while True:
-        _, st_join = _http_json(f"{control_url}/status")
+        st_join = client.status()
         if st_join["serving"].get("-1", 0) >= spec.engines + 1:
             break
         if time.monotonic() > deadline:
@@ -481,29 +486,41 @@ def _drive(config_name: str, run_id: str, stitch_run: dict) -> dict:
         time.sleep(3)
     result["serving_after_late_join"] = st_join["serving"]
 
-    # Check Control modal.Dict persistence has adapters_mode == "in_place".
+    # Check Control modal.Dict persistence has adapters_active=True and authoritative inflight_adapters.
     store = modal.Dict.from_name("stitch-control-state")
     persisted = store.get(run_id)
-    assert persisted is not None and persisted.get("adapters_mode") == "in_place", (
-        persisted
-    )
+    assert persisted is not None and persisted.get("adapters_active") is True, persisted
+    inflight_persisted = persisted.get("inflight_adapters") or {}
+    assert "t0@@inflight" in inflight_persisted
+    assert inflight_persisted["t0@@inflight"]["weight_version"] == "3"
+    assert "t3@@inflight" not in inflight_persisted
+    assert "bad_tenant@@inflight" not in inflight_persisted
     result["control_dict_state"] = {
         "head": persisted.get("head"),
-        "adapters_mode": persisted.get("adapters_mode"),
+        "adapters_active": persisted.get("adapters_active"),
+        "inflight_adapters": sorted(inflight_persisted),
     }
 
-    # 8. Sample t0 across the 3-engine fleet to ensure the late joiner loads t0@v3 cleanly,
+    # 8. Sample t0@@inflight and snap_t across the 3-engine fleet to verify late joiner parity,
     # then record the reference adapter directory on Volume for byte-exact slot check.
-    t0_target = os.readlink(adapters_root / "t0" / "sampler_weights" / "latest")
-    result["t0_v3_rel"] = str(Path(run_id) / "t0" / "sampler_weights" / t0_target)
+    assert d0_v3 is not None
+    result["t0_v3_rel"] = str(Path(run_id) / "t0" / "sampler_weights" / d0_v3.name)
     t0_samples = [
-        _sample("t0/sampler_weights/latest", [700 + i] * 64)["meta_info"][
-            "weight_version"
-        ]
+        _sample("t0@@inflight", [700 + i] * 64)["meta_info"]["weight_version"]
         for i in range(12)
     ]
     assert all(v == "3" for v in t0_samples), t0_samples
     result["t0_fleet_versions_after_join"] = t0_samples
+    snap_samples = [
+        _sample(
+            snap_lora_id,
+            [800 + i] * 64,
+            backfill_paths={snap_lora_id: str(snap_phys)},
+        )["meta_info"]["completion_tokens"]
+        for i in range(6)
+    ]
+    assert all(n > 0 for n in snap_samples), snap_samples
+    result["snap_fleet_tokens_after_join"] = snap_samples
 
     result["initial_containers"] = initial_containers
     result["engines_at_end"] = sorted(
@@ -587,7 +604,7 @@ upload(json.dumps([json.load(open(f)) for f in files]).encode())
         check_out = Path(harness.DATA) / "mlora-checks" / run_id
         for cid in containers:
             ranks = ep._in_engine(
-                cid, check_out, slot_script, expected_dir, "t0/sampler_weights/latest"
+                cid, check_out, slot_script, expected_dir, "t0@@inflight"
             )
             slot_checks[cid] = ranks
             assert len(ranks) == spec.engine_gpus, (

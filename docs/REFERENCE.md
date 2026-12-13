@@ -1,6 +1,6 @@
 # Stitch Reference
 
-Detailed HTTP Control API, Volume v2 adapter layout, and module architecture for Stitch `v0.1.0`.
+Detailed HTTP Control API, Volume v2 adapter layout, and module architecture for Stitch `v0.1.1`.
 
 ## HTTP Control API
 
@@ -9,10 +9,10 @@ All Control API endpoints require Modal Proxy Auth (`Modal-Key` + `Modal-Secret`
 | Route | `StitchClient` Method | Request Body / Params | Response / Errors |
 | --- | --- | --- | --- |
 | `GET /info` | `client.info()` | — | `{"inference_url": "..."}` |
-| `GET /status` | `client.status(...)` | optional `start`, `start_id`, `head`, `publication` | `head`, `mode`, `adapters_mode`, `adapters_seq`, `serving`, `catching_up`, `gpus`, `engines`, optional `solver` |
-| `POST /start` | `client.start(...)` | `{"version": int, "publication": dict?}` | `{"inference_url", "start_id", ...status}`; `409` on mode/kind/version conflict |
+| `GET /status` | `client.status(...)` | optional `start`, `start_id`, `head`, `publication` | `head`, `adapters_active`, `adapters_seq`, `inflight_adapters`, `serving`, `catching_up`, `gpus`, `engines`, optional `solver` |
+| `POST /start` | `client.start(...)` | `{"version": int, "publication": dict?}` | `{"inference_url", "start_id", ...status}`; `409` on kind/version conflict |
 | `POST /versions` | `client.publish_version(...)` | `{"version", "base_version", "start", "start_id", "publication"?}` | Barrier stats per engine; `409` wrong start/base, `422` all engines failed |
-| `POST /adapters` | `client.publish_adapter(...)` / `withdraw_adapter(...)` | `{"path", "mode", "withdrawn", "start", "start_id"}` | `{"seq", "path", "withdrawn", "seconds", "engines"}`; `409` conflict, `422` adapter rejected |
+| `POST /adapters` | `client.publish_adapter(...)` / `withdraw_adapter(...)` | `{"path", "lora_name", "weight_version", "withdrawn", "start", "start_id"}` | `{"seq", "path", "lora_name", "weight_version", "withdrawn", "seconds", "engines"}`; `409` conflict/invalid args, `422` adapter rejected |
 | `POST /steps` | `client.report_steps(...)` | `{"seconds", "waited", "consumed"}` | `{}` (feeds trainer-paced elastic autoscaler) |
 | `POST /load` | `client.report_load(...)` | optional `{"produced", "held", "lifetime"}` | `{"capacity", "running", "queued"}` |
 
@@ -24,25 +24,22 @@ All Control API endpoints require Modal Proxy Auth (`Modal-Key` + `Modal-Secret`
 <adapters_root>/
   <adapter_id>/
     sampler_weights/
-      # mode="in_place" (mutable symlink -> immutable versioned dir)
-      latest -> .v000002-a1b2c3d4
+      # Immutable physical version directories (stage_adapter_dir writes .v{version:06d}-{tag})
       .v000001-9f8e7d6c/
         adapter_config.json
         adapter_model.safetensors
-        version.json            # {"version": 1, "adapter": "<adapter_id>"}
       .v000002-a1b2c3d4/
         adapter_config.json
         adapter_model.safetensors
-        version.json            # {"version": 2, "adapter": "<adapter_id>"}
 
-      # mode="snapshot" (immutable versioned dir per step)
-      1/
+      # Optional snapshot symlinks (e.g. Miles checkpoint symlinks -> physical .<name>.<cid> dir)
+      snap1 -> .snap1.c1a2b3
+      .snap1.c1a2b3/
         adapter_config.json
         adapter_model.safetensors
-        version.json            # {"version": 1, "adapter": "<adapter_id>"}
 ```
 
-Engines mount the adapters Volume privately (`/stitch-adapters`, read-only) and copy staged directories onto local disk at `config.adapters` so SGLang never holds Volume file descriptors open during `volume.reload()`.
+Engines mount the adapters Volume privately (`/stitch-adapters`, read-only), resolve any symlink to its physical path under the Volume root, and copy staged directories onto local disk at `<config.adapters>/<rel_physical_dir>` so SGLang never holds Volume file descriptors open during `volume.reload()`. Inflight adapters (`lora_name` + `weight_version` set) are tracked in Control's persisted `inflight_adapters` map and applied via `/update_lora_adapter`; snapshots (`lora_name=None`) are staged locally with zero SGLang RPC.
 
 ## Codebase Layout
 

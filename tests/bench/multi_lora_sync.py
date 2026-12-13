@@ -608,7 +608,7 @@ def _run_standalone_tinker_gateway_check(
         import tinker  # noqa: F401
     except ImportError:
         subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-q", "tinker==0.36.0"],
+            [sys.executable, "-m", "pip", "install", "-q", "tinker==0.39.2"],
             check=True,
         )
 

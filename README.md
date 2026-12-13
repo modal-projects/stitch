@@ -8,8 +8,7 @@ Autoscaled inference and rollout pools on Modal that follow one or more trainers
 | --- | --- | --- |
 | **FFT (`gpu-delta`)** | Lossless delta chains over Volume v2 (fused XOR + Zstd) | Full-weight RL (Miles / Dojo) or `--lora-merge-for-rollout` (`in_place` or `retract`) |
 | **Single-LoRA (`disk-lora`)** | Self-contained PEFT adapter snapshots uploaded via `upload_versions` | Single-trainer native LoRA RL (supports attention DP, `in_place` or `retract`) |
-| **Multi-LoRA (`in_place`)** | Stable logical adapter per tenant updated in place off-loop | Shared multi-tenant pools (Spindle): ms swaps, no extra slot churn, reuses KV cache across steps (slightly off-policy vs. `snapshot`), per-tenant `422` isolation |
-| **Multi-LoRA (`snapshot`)** | Immutable versioned adapter paths loaded lazily on demand | Strict per-version isolation or heavily oversubscribed multi-tenant pools where active tenants exceed GPU LoRA slots |
+| **Multi-LoRA (`adapters`)** | Unified pool supporting **inflight** (`lora_name` + `weight_version`, ms in-place updates & KV reuse) and **snapshot** (`lora_name=None`, immutable lazy-loaded paths) simultaneously | Shared multi-tenant pools: mix active RL tenants (inflight) with frozen eval/rollback checkpoints (snapshot) on one pool, with per-tenant `422` isolation |
 
 ---
 
@@ -17,7 +16,7 @@ Autoscaled inference and rollout pools on Modal that follow one or more trainers
 
 ### 1. Install & Modal CLI
 ```bash
-uv add "stitch @ git+https://github.com/modal-projects/stitch@v0.1.0"
+uv add "stitch @ git+https://github.com/modal-projects/stitch@v0.1.1"
 modal setup
 ```
 
@@ -51,7 +50,7 @@ Every Stitch Control and Inference endpoint is protected by **Modal Proxy Auth**
         https://<your-stitch-control-url>/info
    ```
 
-> **Pinned engine/trainer branches:** `v0.1.0` pairs with `modal-projects/sglang@stitch` and `modal-projects/miles@stitch` on top of `radixark/miles:dev-202612082207` (with `nvidia-libnvcomp-cu13==6.0.0.12` installed on trainer and engine images for `gpu-delta`).
+> **Pinned engine/trainer branches:** `v0.1.1` pairs with `modal-projects/sglang@stitch` and `modal-projects/miles@stitch` on top of `radixark/miles:dev-202612130946` (with `nvidia-libnvcomp-cu13==6.0.0.12` installed on trainer and engine images for `gpu-delta`).
 
 ---
 
@@ -66,7 +65,7 @@ from stitch import GpuOverride, PoolConfig, RunConfig, SGLangConfig, create_run
 run = create_run(
     RunConfig(
         run_id="qwen36-rl-01",
-        image="radixark/miles:dev-202612082207",  # or your Modal image ID (`im-...`) with sglang:stitch
+        image="radixark/miles:dev-202612130946",  # or your Modal image ID (`im-...`) with sglang:stitch
         volumes={
             "/checkpoints": "miles-checkpoints",
             "/versions": "stitch-versions-v2",
@@ -138,28 +137,36 @@ Dojo automatically creates Volume v2 mounts, reuses the trainer's built `MODAL_I
 
 ---
 
-## 3. Multi-LoRA & Custom Integrators (e.g. Spindle)
+## 3. Multi-LoRA & Custom Integrators
+
+A single `kind="adapters"` pool serves **inflight** adapters (live logical LoRA names updated in place via `/update_lora_adapter`) and **snapshot** adapters (immutable paths staged onto local disk with zero SGLang RPC and loaded lazily via `lora_backfill_paths`) simultaneously:
 
 ```python
 from stitch import PoolConfig, RunConfig, SGLangConfig, StitchClient, create_run, stage_adapter_dir
 
 run = create_run(
     RunConfig(
-        run_id="spindle-pool-01",
-        image="radixark/miles:dev-202612082207",
+        run_id="multi-lora-pool-01",
+        image="radixark/miles:dev-202612130946",
         volumes={"/checkpoints": "miles-checkpoints", "/versions": "stitch-versions-v2", "/adapters": "stitch-adapters-v2"},
         checkpoint="/checkpoints/qwen3-6-35b-a3b-release-bf16",
-        versions="/versions/spindle-pool-01",
-        adapters="/adapters/spindle-pool-01",
+        versions="/versions/multi-lora-pool-01",
+        adapters="/adapters/multi-lora-pool-01",
         engine=SGLangConfig(server_args={"--tp-size": "1", "--enable-lora": "", "--max-loras-per-batch": "8", "--max-lora-rank": "32"}),
         pool=PoolConfig(gpu=["B200:1", "H200:1"], min_containers=2),
     )
 )
 
 client = StitchClient(run.url)
-start_id = client.start(-1, kind="adapters", mode="in_place")["start_id"]  # idempotent across trainers; 409 on conflict
-rel_path = stage_adapter_dir("/adapters/spindle-pool-01", "tenant-a", version=1, source_dir="/tmp/peft_export", mode="in_place", commit_volume="stitch-adapters-v2")
-client.publish_adapter(rel_path, mode="in_place", start=-1, start_id=start_id)  # HTTP 422 isolates bad adapters per tenant
+start_id = client.start(-1, kind="adapters")["start_id"]  # idempotent across trainers; 409 on conflict
+
+# Inflight update: stages physical dir and calls SGLang /update_lora_adapter (HTTP 422 isolates bad adapters)
+rel_path = stage_adapter_dir("/adapters/multi-lora-pool-01", "tenant-a", version=1, source_dir="/tmp/peft_export", commit_volume="stitch-adapters-v2")
+client.publish_adapter(path=rel_path, lora_name="tenant-a@@inflight", weight_version="1", start=-1, start_id=start_id)
+
+# Snapshot stage on the same pool (lora_name=None): stages physical dir locally with zero SGLang RPC
+snap_path = stage_adapter_dir("/adapters/multi-lora-pool-01", "tenant-b", version=1, source_dir="/tmp/peft_snap", commit_volume="stitch-adapters-v2")
+client.publish_adapter(path=snap_path, start=-1, start_id=start_id)
 ```
 
 > Multi-LoRA pools disallow attention DP (`--dp-size > 1` with attention DP) because adapters are pinned under attention DP. For the full HTTP Control API, error codes, and Volume v2 adapter directory layout, see [docs/REFERENCE.md](docs/REFERENCE.md).
