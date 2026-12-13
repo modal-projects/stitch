@@ -12,8 +12,14 @@ def test_format_status_renders_summary_and_engines():
         "r1",
         {
             "head": -1,
-            "mode": "in_place",
+            "adapters_active": True,
             "adapters_seq": 4,
+            "inflight_adapters": {
+                "m1@@inflight": {
+                    "path": "m1/sampler_weights/.v1.c1",
+                    "weight_version": "1",
+                }
+            },
             "serving": {"-1": 2},
             "catching_up": 1,
             "gpus": {"NVIDIA B200": 2},
@@ -38,7 +44,7 @@ def test_format_status_renders_summary_and_engines():
         },
     )
     assert "run: r1" in text
-    assert "mode: in_place" in text
+    assert "mode: adapters" in text
     assert "adapters_seq: 4" in text
     assert "serving: 2" in text
     assert "catching_up: 1" in text
@@ -51,8 +57,9 @@ def test_format_status_renders_summary_and_engines():
 def test_cli_status_with_control_url_and_json(monkeypatch, capsys):
     payload = {
         "head": 3,
-        "mode": None,
+        "adapters_active": False,
         "adapters_seq": 0,
+        "inflight_adapters": {},
         "serving": {"3": 1},
         "catching_up": 0,
         "gpus": {"NVIDIA B300": 1},

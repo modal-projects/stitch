@@ -7,8 +7,15 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 
-ADAPTER_MODES = ("snapshot", "in_place")
 _MAX_ADAPTER_HINTS = 1024
+
+
+def _check_optional_nonempty(name: str, value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise Refused(f"{name} must be a non-empty string")
+    return value
 
 
 def _adapter_path_matches(hint_path: str, err_path: str) -> bool:
@@ -73,25 +80,34 @@ class ControlService:
         state: dict | None = None,
         on_state: Callable[[dict], None] | None = None,
     ):
-        """The run's start, head, and adapter mode are restored from `state` if given, else unknown until /start."""
+        """The run's start, head, and adapter state are restored from `state` if given, else unknown until /start."""
         self.clocks = clocks
         self._on_state = on_state
         self.head: int | None = None
         self.publication: dict | None = None
         self.start_version: int | None = None
         self.start_id: str | None = None
-        self.adapters_mode: str | None = None
+        self.adapters_active: bool = False
+        self.inflight_adapters: dict[str, dict[str, str]] = {}
         if state:
             self.start_version = state.get("start_version")
             self.start_id = state.get("start_id")
             self.head = state.get("head")
             self.publication = state.get("publication")
-            self.adapters_mode = state.get("adapters_mode")
-        # Unique per Control instance so engines do a full Volume scan after a Control restart.
+            self.adapters_active = bool(state.get("adapters_active", False))
+            raw_inflight = state.get("inflight_adapters")
+            if isinstance(raw_inflight, dict):
+                self.inflight_adapters = {
+                    k: dict(v)
+                    for k, v in raw_inflight.items()
+                    if isinstance(v, dict)
+                }
+        # Unique per Control instance so engines do a full sync after a Control restart.
         self.adapters_id: str = secrets.token_hex(8)
         self.adapters_seq: int = 0
-        self._adapter_hints: list[tuple[int, str]] = []
+        self._adapter_hints: list[tuple[int, dict]] = []
         self._adapter_errors: dict[int, dict[str, str]] = {}
+        self._inflight_seq: dict[str, int] = {}
         self.engines: dict[str, _Engine] = {}
         self.ending: dict[str, str] = {}
         self.failed: dict[str, int] = {}
@@ -127,7 +143,7 @@ class ControlService:
                     "publication": None,
                     **self._adapters_reply(adapters_seq, adapters_id),
                 }
-            adapters_ready = self.adapters_mode is None or (
+            adapters_ready = (not self.adapters_active) or (
                 adapters_id == self.adapters_id and adapters_seq == self.adapters_seq
             )
             engine.open = version == self.head and adapters_ready
@@ -221,14 +237,22 @@ class ControlService:
             )
             if errors and adapters_id == self.adapters_id and seq > 0:
                 window = [
-                    (h_seq, h_path)
-                    for h_seq, h_path in self._adapter_hints
+                    (h_seq, hint)
+                    for h_seq, hint in self._adapter_hints
                     if prev_seq < h_seq <= seq
                 ]
-                for err_path, msg in errors.items():
-                    entry = f"{err_path}: {msg}"
-                    for h_seq, h_path in window:
-                        if _adapter_path_matches(h_path, err_path):
+                for err_key, msg in errors.items():
+                    entry = f"{err_key}: {msg}"
+                    for h_seq, hint in window:
+                        matched = (
+                            hint["lora_name"] == err_key
+                            if hint["lora_name"] is not None
+                            else (
+                                hint["path"] is not None
+                                and _adapter_path_matches(hint["path"], err_key)
+                            )
+                        )
+                        if matched:
                             by_engine = self._adapter_errors.setdefault(h_seq, {})
                             existing = by_engine.get(engine_id)
                             by_engine[engine_id] = (
@@ -280,21 +304,14 @@ class ControlService:
     def start(self, version: int, publication: dict | None = None) -> dict:
         """Starts or resumes the run at `version`, retiring any engine ahead of it.
 
-        For `kind="adapters"` pools, `/start` is idempotent on matching `(version, mode)`
-        and refuses any attempt to switch `kind`, `mode`, or `version` once started.
+        For `kind="adapters"` pools, `/start` is idempotent on matching `(version, kind="adapters")`
+        and refuses any attempt to switch `kind` or `version` once started.
         """
         incoming_kind = (
             publication.get("kind") if isinstance(publication, dict) else None
         )
-        incoming_mode: str | None = None
-        if incoming_kind == "adapters":
-            incoming_mode = publication.get("mode", "snapshot")
-            if incoming_mode not in ADAPTER_MODES:
-                raise Refused(
-                    f"adapter mode {incoming_mode!r} is not one of {ADAPTER_MODES}"
-                )
         with self.condition:
-            active_adapters = self.adapters_mode is not None or (
+            active_adapters = self.adapters_active or (
                 isinstance(self.publication, dict)
                 and self.publication.get("kind") == "adapters"
             )
@@ -302,31 +319,16 @@ class ControlService:
                 active_adapters or incoming_kind == "adapters"
             ):
                 if active_adapters and incoming_kind == "adapters":
-                    active_mode = self.adapters_mode or (
-                        self.publication.get("mode", "snapshot")
-                        if isinstance(self.publication, dict)
-                        else None
-                    )
-                    if incoming_mode != active_mode:
-                        raise Refused(
-                            f"pool is already started in adapters mode {active_mode!r} "
-                            f"at version {self.start_version}; cannot switch to mode {incoming_mode!r}"
-                        )
                     if version != self.start_version:
                         raise Refused(
-                            f"pool is already started in adapters mode {active_mode!r} "
+                            f"pool is already started for adapters "
                             f"at version {self.start_version}; cannot restart at version {version}"
                         )
                     self.trainer_heard = time.monotonic()
                     return {"start_id": self.start_id, **self._status()}
                 if active_adapters:
-                    active_mode = self.adapters_mode or (
-                        self.publication.get("mode", "snapshot")
-                        if isinstance(self.publication, dict)
-                        else None
-                    )
                     raise Refused(
-                        f"pool is already started in adapters mode {active_mode!r} "
+                        f"pool is already started for adapters "
                         f"at version {self.start_version}; cannot restart with kind {incoming_kind!r}"
                     )
                 active_kind = (
@@ -336,14 +338,14 @@ class ControlService:
                 )
                 raise Refused(
                     f"pool is already started with kind {active_kind!r} "
-                    f"at version {self.start_version}; cannot switch to adapters mode {incoming_mode!r}"
+                    f"at version {self.start_version}; cannot switch to adapters"
                 )
 
             self.trainer_heard = time.monotonic()
             self.start_version, self.start_id = version, secrets.token_hex(8)
             self.publication = publication
-            if incoming_mode is not None:
-                self.adapters_mode = incoming_mode
+            if incoming_kind == "adapters":
+                self.adapters_active = True
             self._set_head(version)
             self._persist()
             for engine_id, engine in self.engines.items():
@@ -377,33 +379,71 @@ class ControlService:
 
     def publish_adapter(
         self,
-        path: str,
-        mode: str,
-        withdrawn: bool,
-        start_version: int,
-        start_id: str,
+        *,
+        path: str | None = None,
+        lora_name: str | None = None,
+        weight_version: str | None = None,
+        withdrawn: bool = False,
+        start_version: int = -1,
+        start_id: str = "",
     ) -> dict:
-        """Waits until every open engine has applied the adapter change at `path` under trainer-owned `mode`."""
-        if mode not in ADAPTER_MODES:
-            raise Refused(f"adapter mode {mode!r} is not one of {ADAPTER_MODES}")
+        """Waits until every open engine has applied an inflight or snapshot adapter change."""
+        path = _check_optional_nonempty("path", path)
+        lora_name = _check_optional_nonempty("lora_name", lora_name)
+        weight_version = _check_optional_nonempty("weight_version", weight_version)
+        if not isinstance(start_id, str) or not start_id:
+            raise Refused("start_id is required")
+        if not withdrawn:
+            if path is None:
+                raise Refused("path is required when withdrawn is False")
+            if lora_name is not None and weight_version is None:
+                raise Refused("weight_version is required when lora_name is set")
+        else:
+            if lora_name is None and path is None:
+                raise Refused(
+                    "at least one of lora_name or path is required when withdrawn is True"
+                )
+
+        hint = {
+            "path": path,
+            "lora_name": lora_name,
+            "weight_version": weight_version,
+            "withdrawn": withdrawn,
+        }
+        prev_inflight: dict[str, str] | None = None
         with self.condition:
             self.trainer_heard = time.monotonic()
             self._check_trainer(start_version, start_id, start_version)
-            if self.adapters_mode is None:
-                self.adapters_mode = mode
-                self._persist()
-            elif self.adapters_mode != mode:
-                raise Refused(
-                    f"adapter mode {mode!r} does not match the run's {self.adapters_mode!r}"
-                )
+            changed = False
+            if not self.adapters_active:
+                if self.publication is not None and not (
+                    isinstance(self.publication, dict)
+                    and self.publication.get("kind") == "adapters"
+                ):
+                    raise Refused("pool is not started for adapters")
+                self.adapters_active = True
+                changed = True
             self.adapters_seq += 1
             seq = self.adapters_seq
-            self._adapter_hints.append((seq, path))
+            self._adapter_hints.append((seq, hint))
             if len(self._adapter_hints) > _MAX_ADAPTER_HINTS:
                 self._adapter_hints = self._adapter_hints[-_MAX_ADAPTER_HINTS:]
                 oldest = self._adapter_hints[0][0]
                 for stale_seq in [s for s in self._adapter_errors if s < oldest]:
                     del self._adapter_errors[stale_seq]
+            if lora_name is not None:
+                if withdrawn:
+                    prev_inflight = self.inflight_adapters.pop(lora_name, None)
+                else:
+                    prev_inflight = self.inflight_adapters.get(lora_name)
+                    self.inflight_adapters[lora_name] = {
+                        "path": path,
+                        "weight_version": weight_version,
+                    }
+                self._inflight_seq[lora_name] = seq
+                changed = True
+            if changed:
+                self._persist()
             now = time.monotonic()
             for engine in self.engines.values():
                 if (
@@ -411,7 +451,9 @@ class ControlService:
                 ) and engine.adapters_behind_since is None:
                     engine.adapters_behind_since = now
             self.condition.notify_all()
-        return self._adapters_barrier(seq, path, withdrawn, start_id)
+        return self._adapters_barrier(
+            seq, hint, start_id, prev_inflight=prev_inflight
+        )
 
     def status(
         self,
@@ -449,9 +491,7 @@ class ControlService:
         if self.head is None and head is not None:
             self.publication = publication
             if isinstance(publication, dict) and publication.get("kind") == "adapters":
-                mode = publication.get("mode", "snapshot")
-                if mode in ADAPTER_MODES:
-                    self.adapters_mode = mode
+                self.adapters_active = True
             self._set_head(head)
             changed = True
         if changed:
@@ -465,24 +505,27 @@ class ControlService:
                     "start_id": self.start_id,
                     "head": self.head,
                     "publication": self.publication,
-                    "adapters_mode": self.adapters_mode,
+                    "adapters_active": self.adapters_active,
+                    "inflight_adapters": {
+                        k: dict(v) for k, v in self.inflight_adapters.items()
+                    },
                 }
             )
 
     def _adapters_behind(self, adapters_seq: int, adapters_id: str | None) -> bool:
-        if self.adapters_mode is None:
+        if not self.adapters_active:
             return False
         return adapters_id != self.adapters_id or adapters_seq < self.adapters_seq
 
     def _adapters_reply(self, adapters_seq: int, adapters_id: str | None) -> dict:
-        if self.adapters_mode is None:
+        if not self.adapters_active:
             return {
+                "adapters_active": False,
                 "adapters_seq": 0,
                 "adapters_id": self.adapters_id,
-                "adapters_mode": None,
                 "adapter_hints": [],
             }
-        hints: list[str] | None
+        hints: list[dict] | None
         if adapters_id != self.adapters_id:
             hints = None
         elif adapters_seq >= self.adapters_seq:
@@ -490,18 +533,30 @@ class ControlService:
         elif self._adapter_hints and adapters_seq + 1 < self._adapter_hints[0][0]:
             hints = None
         else:
-            # Preserve order while deduplicating repeated hints for the same path.
-            hints = list(
-                dict.fromkeys(
-                    path for seq, path in self._adapter_hints if seq > adapters_seq
+            # Preserve order while keeping only the latest hint per inflight adapter or snapshot path.
+            deduped: dict[tuple[str, str], dict] = {}
+            for seq, hint in self._adapter_hints:
+                if seq <= adapters_seq:
+                    continue
+                key = (
+                    ("inflight", hint["lora_name"])
+                    if hint["lora_name"] is not None
+                    else ("snapshot", hint["path"] or "")
                 )
-            )
-        return {
+                deduped.pop(key, None)
+                deduped[key] = dict(hint)
+            hints = list(deduped.values())
+        reply: dict = {
+            "adapters_active": True,
             "adapters_seq": self.adapters_seq,
             "adapters_id": self.adapters_id,
-            "adapters_mode": self.adapters_mode,
             "adapter_hints": hints,
         }
+        if hints is None:
+            reply["inflight_adapters"] = {
+                k: dict(v) for k, v in self.inflight_adapters.items()
+            }
+        return reply
 
     def _barrier(self, version: int, start_id: str) -> dict:
         started = time.monotonic()
@@ -533,9 +588,18 @@ class ControlService:
             }
 
     def _adapters_barrier(
-        self, seq: int, path: str, withdrawn: bool, start_id: str
+        self,
+        seq: int,
+        hint: dict,
+        start_id: str,
+        *,
+        prev_inflight: dict[str, str] | None = None,
     ) -> dict:
         started = time.monotonic()
+        path = hint["path"]
+        lora_name = hint["lora_name"]
+        weight_version = hint["weight_version"]
+        withdrawn = hint["withdrawn"]
         with self.condition:
             self._wait_to_know_engines()
             while True:
@@ -552,11 +616,24 @@ class ControlService:
                 self.condition.wait(0.2)
             errors = self._adapter_errors.pop(seq, None)
             if errors:
+                if (
+                    lora_name is not None
+                    and not withdrawn
+                    and self._inflight_seq.get(lora_name) == seq
+                ):
+                    if prev_inflight is None:
+                        self.inflight_adapters.pop(lora_name, None)
+                    else:
+                        self.inflight_adapters[lora_name] = prev_inflight
+                    self._persist()
+                label = lora_name or path
                 detail = "; ".join(f"{eid}: {msg}" for eid, msg in errors.items())
-                raise Failed(f"adapter {path} rejected: {detail}")
+                raise Failed(f"adapter {label} rejected: {detail}")
             return {
                 "seq": seq,
                 "path": path,
+                "lora_name": lora_name,
+                "weight_version": weight_version,
                 "withdrawn": withdrawn,
                 "seconds": time.monotonic() - started,
                 "engines": len(serving),
@@ -678,8 +755,10 @@ class ControlService:
             "serving": Counter(e.version for e in serving.values()),
             "catching_up": sum(not e.open for e in self.engines.values()),
             "gpus": dict(Counter(e.gpu for e in serving.values() if e.gpu is not None)),
+            "adapters_active": self.adapters_active,
             "adapters_seq": self.adapters_seq,
-            "adapters_mode": self.adapters_mode,
-            "mode": self.adapters_mode,
+            "inflight_adapters": {
+                k: dict(v) for k, v in self.inflight_adapters.items()
+            },
             "engines": engines,
         }

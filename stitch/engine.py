@@ -1,7 +1,6 @@
 """Stitch's engine container lifecycle: keeps one engine at the version and adapters the control service names."""
 
 import contextlib
-import json
 import logging
 import os
 import shutil
@@ -178,16 +177,60 @@ class AdapterStage:
         self.local_root = Path(local_root)
         self.volume_root = Path(volume_root)
         self.reload = reload
-        # In place: lora_name -> currently staged local immutable directory path.
+        # Inflight: lora_name -> currently staged local physical directory path.
         self._staged_dirs: dict[str, Path] = {}
+        # Snapshot: normalized rel path -> currently staged local physical directory path.
+        self._snapshot_dirs: dict[str, Path] = {}
         self._lock = threading.Lock()
 
-    def _sync_one(self, rel: str, mode: str, engine: Engine) -> str | None:
-        try:
-            if mode == "in_place":
-                self._sync_in_place(rel, engine)
+    def _rel_path(self, raw: str) -> str:
+        p = Path(raw)
+        if p.is_absolute():
+            if p.is_relative_to(self.local_root):
+                rel = p.relative_to(self.local_root).as_posix()
+            elif p.is_relative_to(self.volume_root):
+                rel = p.relative_to(self.volume_root).as_posix()
             else:
-                self._sync_snapshot(rel)
+                rel = p.as_posix().lstrip("/")
+        else:
+            rel = p.as_posix().lstrip("/")
+        if not rel or rel in (".", "..") or ".." in Path(rel).parts:
+            raise ValueError(f"invalid adapter path: {raw!r}")
+        return rel
+
+    def _resolve_physical_dir(self, src: Path) -> tuple[Path, Path]:
+        if not src.exists() and not src.is_symlink():
+            raise FileNotFoundError(f"adapter directory missing on Volume: {src}")
+        if src.is_symlink():
+            target = Path(os.readlink(src))
+            if target.is_absolute():
+                if target.is_relative_to(self.local_root):
+                    src_dir = self.volume_root / target.relative_to(self.local_root)
+                else:
+                    src_dir = target
+            else:
+                src_dir = src.parent / target
+        else:
+            src_dir = src
+        vol_resolved = self.volume_root.resolve()
+        src_resolved = src_dir.resolve()
+        if not src_resolved.is_relative_to(vol_resolved):
+            raise ValueError(
+                f"adapter path escapes volume root: {src} -> {src_resolved}"
+            )
+        if not src_resolved.is_dir():
+            raise FileNotFoundError(
+                f"adapter directory missing on Volume: {src_resolved}"
+            )
+        rel_physical = src_resolved.relative_to(vol_resolved)
+        return src_resolved, self.local_root / rel_physical
+
+    def _sync_one(self, err_key: str, hint: dict, engine: Engine) -> str | None:
+        try:
+            if hint.get("lora_name") is not None:
+                self._sync_inflight(hint, engine)
+            else:
+                self._sync_snapshot(hint)
         except urllib.error.URLError:
             # SGLang itself is unreachable/dead: let the container exit and be replaced.
             raise
@@ -195,123 +238,220 @@ class AdapterStage:
             if error.status is None or error.status >= 500:
                 # 5xx or internal SGLang failure blames the engine so it exits and is replaced.
                 raise
-            logger.warning("adapter %s rejected by SGLang: %s", rel, error)
+            logger.warning("adapter %s rejected by SGLang: %s", err_key, error)
             return str(error)
         except (OSError, ValueError, KeyError) as error:
-            # Local adapter errors (missing files, broken symlink, corrupt version.json) stay isolated.
-            logger.warning("adapter %s failed to stage: %s", rel, error)
+            # Local adapter errors (missing files, broken symlink, bad path) stay isolated.
+            logger.warning("adapter %s failed to stage: %s", err_key, error)
             return str(error)
         return None
 
     def sync(
-        self, hints: list[str] | None, mode: str, engine: Engine
+        self,
+        hints: list[dict] | None,
+        inflight_adapters: dict[str, dict[str, str]] | None,
+        engine: Engine,
     ) -> dict[str, str]:
         """Reloads the adapters Volume and applies changed (or all) adapters; returns per-adapter errors."""
         self.reload()
         self.local_root.mkdir(parents=True, exist_ok=True)
-        targets = self._targets(hints, mode)
+        work = self._work(hints, inflight_adapters)
         errors: dict[str, str] = {}
-        if len(targets) <= 1:
-            for rel in targets:
-                err = self._sync_one(rel, mode, engine)
+        if len(work) <= 1:
+            for err_key, hint in work:
+                err = self._sync_one(err_key, hint, engine)
                 if err is not None:
-                    errors[rel] = err
+                    errors[err_key] = err
             return errors
 
-        with ThreadPoolExecutor(max_workers=min(len(targets), 4)) as pool:
+        with ThreadPoolExecutor(max_workers=min(len(work), 4)) as pool:
             futures = [
-                (rel, pool.submit(self._sync_one, rel, mode, engine)) for rel in targets
+                (err_key, pool.submit(self._sync_one, err_key, hint, engine))
+                for err_key, hint in work
             ]
             try:
-                for rel, fut in futures:
+                for err_key, fut in futures:
                     err = fut.result()
                     if err is not None:
-                        errors[rel] = err
+                        errors[err_key] = err
             except BaseException:
                 for _, fut in futures:
                     fut.cancel()
                 raise
         return errors
 
-    def _targets(self, hints: list[str] | None, mode: str) -> list[str]:
+    def _work(
+        self,
+        hints: list[dict] | None,
+        inflight_adapters: dict[str, dict[str, str]] | None,
+    ) -> list[tuple[str, dict]]:
         if hints is not None:
-            rels = []
+            # Deduplicate to the last hint per logical key so parallel workers never race on the same adapter.
+            deduped: dict[tuple[str, str], tuple[str, dict]] = {}
             for hint in hints:
-                p = Path(hint)
-                rel = (
-                    p.relative_to(self.local_root).as_posix()
-                    if p.is_absolute() and p.is_relative_to(self.local_root)
-                    else p.as_posix().lstrip("/")
+                lora_name = hint.get("lora_name")
+                if lora_name is not None:
+                    key = ("inflight", lora_name)
+                    err_key = lora_name
+                else:
+                    raw_path = hint.get("path") or ""
+                    try:
+                        err_key = self._rel_path(raw_path)
+                    except ValueError:
+                        err_key = raw_path
+                    key = ("snapshot", err_key)
+                deduped.pop(key, None)
+                deduped[key] = (err_key, hint)
+            return list(deduped.values())
+
+        # Full sync on initial open, late join, or Control restart.
+        active_inflight = inflight_adapters or {}
+        items: list[tuple[str, dict]] = []
+        inflight_physical: set[Path] = set()
+        for lora_name, info in sorted(active_inflight.items()):
+            items.append(
+                (
+                    lora_name,
+                    {
+                        "lora_name": lora_name,
+                        "path": info["path"],
+                        "weight_version": info["weight_version"],
+                        "withdrawn": False,
+                    },
                 )
-                if rel not in rels:
-                    rels.append(rel)
-            return rels
-        # Full scan on initial open, late join, or Control restart.
-        found: list[str] = []
-        if not self.volume_root.exists():
-            return found
-        if mode == "in_place":
-            for link in sorted(self.volume_root.glob("*/sampler_weights/latest")):
-                if link.is_symlink() or link.is_dir():
-                    found.append(link.relative_to(self.volume_root).as_posix())
-            # Also clean up any adapter staged locally that was deleted while Control restarted.
-            with self._lock:
-                staged_keys = list(self._staged_dirs)
-            for existing in staged_keys:
-                if existing not in found:
-                    found.append(existing)
-        else:
+            )
+            with contextlib.suppress(OSError, ValueError):
+                rel = self._rel_path(info["path"])
+                _, local_dir = self._resolve_physical_dir(self.volume_root / rel)
+                inflight_physical.add(local_dir)
+
+        with self._lock:
+            staged_keys = list(self._staged_dirs)
+            snapshot_keys = list(self._snapshot_dirs)
+
+        for existing in sorted(staged_keys):
+            if existing not in active_inflight:
+                items.append(
+                    (
+                        existing,
+                        {
+                            "lora_name": existing,
+                            "path": None,
+                            "weight_version": None,
+                            "withdrawn": True,
+                        },
+                    )
+                )
+
+        scanned_snapshots: set[str] = set()
+        if self.volume_root.exists():
             for entry in sorted(self.volume_root.glob("*/sampler_weights/*")):
                 if entry.name.startswith("."):
                     continue
-                if entry.is_dir() or entry.is_symlink():
-                    found.append(entry.relative_to(self.volume_root).as_posix())
-        return found
+                if not (entry.is_dir() or entry.is_symlink()):
+                    continue
+                already_inflight = False
+                with contextlib.suppress(OSError, ValueError):
+                    _, local_dir = self._resolve_physical_dir(entry)
+                    already_inflight = local_dir in inflight_physical
+                if already_inflight:
+                    continue
+                rel = entry.relative_to(self.volume_root).as_posix()
+                scanned_snapshots.add(rel)
+                items.append(
+                    (
+                        rel,
+                        {
+                            "lora_name": None,
+                            "path": rel,
+                            "weight_version": None,
+                            "withdrawn": False,
+                        },
+                    )
+                )
 
-    def _sync_in_place(self, rel: str, engine: Engine) -> None:
-        src_link = self.volume_root / rel
-        if not src_link.exists() and not src_link.is_symlink():
+        for existing_snap in sorted(snapshot_keys):
+            if existing_snap in scanned_snapshots:
+                continue
+            src = self.volume_root / existing_snap
+            if not src.exists() and not src.is_symlink():
+                items.append(
+                    (
+                        existing_snap,
+                        {
+                            "lora_name": None,
+                            "path": existing_snap,
+                            "weight_version": None,
+                            "withdrawn": True,
+                        },
+                    )
+                )
+        return items
+
+    def _sync_inflight(self, hint: dict, engine: Engine) -> None:
+        lora_name = hint["lora_name"]
+        if hint.get("withdrawn"):
             with self._lock:
-                old_dir = self._staged_dirs.pop(rel, None)
+                old_dir = self._staged_dirs.pop(lora_name, None)
+                still_used = old_dir is not None and (
+                    old_dir in self._staged_dirs.values()
+                    or old_dir in self._snapshot_dirs.values()
+                )
             if old_dir is not None:
-                engine.unload_lora(rel)
-                if old_dir.exists():
+                engine.unload_lora(lora_name)
+                if not still_used and old_dir.exists():
                     shutil.rmtree(old_dir, ignore_errors=True)
             return
 
-        if src_link.is_symlink():
-            target_name = os.readlink(src_link)
-            src_dir = src_link.parent / target_name
-        else:
-            src_dir = src_link
-        if not src_dir.is_dir():
-            raise FileNotFoundError(f"adapter directory missing on Volume: {src_dir}")
-
-        local_dir = self.local_root / src_dir.relative_to(self.volume_root)
+        rel = self._rel_path(hint["path"])
+        weight_version = str(hint["weight_version"])
+        src_dir, local_dir = self._resolve_physical_dir(self.volume_root / rel)
         self._copy_dir_once(src_dir, local_dir)
-        version_file = local_dir / "version.json"
-        if not version_file.is_file():
-            raise FileNotFoundError(f"missing {version_file.name} in {local_dir}")
-        weight_version = str(json.loads(version_file.read_text())["version"])
-
-        engine.update_lora(rel, str(local_dir), weight_version)
+        engine.update_lora(lora_name, str(local_dir), weight_version)
         with self._lock:
-            old_dir = self._staged_dirs.get(rel)
-            self._staged_dirs[rel] = local_dir
-        if old_dir is not None and old_dir != local_dir and old_dir.exists():
+            old_dir = self._staged_dirs.get(lora_name)
+            self._staged_dirs[lora_name] = local_dir
+            prune_old = (
+                old_dir is not None
+                and old_dir != local_dir
+                and old_dir not in self._staged_dirs.values()
+                and old_dir not in self._snapshot_dirs.values()
+            )
+        if prune_old and old_dir.exists():
             shutil.rmtree(old_dir, ignore_errors=True)
 
-    def _sync_snapshot(self, rel: str) -> None:
+    def _sync_snapshot(self, hint: dict) -> None:
+        rel = self._rel_path(hint["path"])
         src = self.volume_root / rel
-        dst = self.local_root / rel
-        if not src.exists() and not src.is_symlink():
-            if dst.is_symlink() or dst.is_file():
-                dst.unlink(missing_ok=True)
-            elif dst.is_dir():
-                shutil.rmtree(dst, ignore_errors=True)
+        if hint.get("withdrawn"):
+            candidates: list[Path] = [self.local_root / rel]
+            if src.exists() or src.is_symlink():
+                with contextlib.suppress(OSError, ValueError):
+                    _, phys_dir = self._resolve_physical_dir(src)
+                    if phys_dir not in candidates:
+                        candidates.append(phys_dir)
+            with self._lock:
+                prev_dir = self._snapshot_dirs.pop(rel, None)
+                if prev_dir is not None and prev_dir not in candidates:
+                    candidates.append(prev_dir)
+                for alias in [
+                    k for k, v in self._snapshot_dirs.items() if v in candidates
+                ]:
+                    del self._snapshot_dirs[alias]
+                in_use = set(self._staged_dirs.values())
+            for dst in candidates:
+                if dst in in_use:
+                    continue
+                if dst.is_symlink() or dst.is_file():
+                    dst.unlink(missing_ok=True)
+                elif dst.is_dir():
+                    shutil.rmtree(dst, ignore_errors=True)
             return
-        real_src = src.parent / os.readlink(src) if src.is_symlink() else src
-        self._copy_dir_once(real_src, dst)
+
+        src_dir, local_dir = self._resolve_physical_dir(src)
+        self._copy_dir_once(src_dir, local_dir)
+        with self._lock:
+            self._snapshot_dirs[rel] = local_dir
 
     @staticmethod
     def _copy_dir_once(src: Path, dst: Path) -> None:
@@ -448,8 +588,9 @@ class EngineContainer:
         self.adapters_id: str | None = None
         self.target_adapters_seq: int = 0
         self.target_adapters_id: str | None = None
-        self.adapters_mode: str | None = None
-        self._pending_hints: list[str] | None = []
+        self.adapters_active: bool = False
+        self._pending_hints: list[dict] | None = []
+        self._pending_inflight: dict[str, dict[str, str]] | None = None
         self.newer = threading.Condition()
         self.exiting = False
 
@@ -554,25 +695,38 @@ class EngineContainer:
     def _record_reply(self, reply: dict) -> None:
         self.start_id = reply.get("start_id") or self.start_id
         self.head, self.publication = reply["head"], reply["publication"]
-        mode = reply.get("adapters_mode")
-        if mode is not None:
-            self.adapters_mode = mode
+        if reply.get("adapters_active"):
+            self.adapters_active = True
             new_id = reply["adapters_id"]
             new_seq = reply["adapters_seq"]
             hints = reply.get("adapter_hints")
             if new_id != self.target_adapters_id or hints is None:
                 self._pending_hints = None
+                raw_inflight = reply.get("inflight_adapters")
+                self._pending_inflight = (
+                    {k: dict(v) for k, v in raw_inflight.items()}
+                    if isinstance(raw_inflight, dict)
+                    else {}
+                )
                 self.target_adapters_id = new_id
                 self.target_adapters_seq = new_seq
             elif new_seq > self.target_adapters_seq:
                 if self._pending_hints is not None:
+                    self._pending_hints.extend(hints)
+                elif self._pending_inflight is not None:
                     for h in hints:
-                        if h not in self._pending_hints:
-                            self._pending_hints.append(h)
+                        if (name := h.get("lora_name")) is not None:
+                            if h.get("withdrawn"):
+                                self._pending_inflight.pop(name, None)
+                            else:
+                                self._pending_inflight[name] = {
+                                    "path": h["path"],
+                                    "weight_version": h["weight_version"],
+                                }
                 self.target_adapters_seq = new_seq
 
     def _needs_adapter_sync(self) -> bool:
-        if self.adapters_mode is None or self.target_adapters_id is None:
+        if not self.adapters_active or self.target_adapters_id is None:
             return False
         return (
             self.adapters_id != self.target_adapters_id
@@ -583,13 +737,18 @@ class EngineContainer:
         with self.newer:
             target_seq = self.target_adapters_seq
             target_id = self.target_adapters_id
-            mode = self.adapters_mode
             hints = None if self._pending_hints is None else list(self._pending_hints)
+            inflight = (
+                None
+                if self._pending_inflight is None
+                else {k: dict(v) for k, v in self._pending_inflight.items()}
+            )
             self._pending_hints = []
-        assert target_id is not None and mode is not None
+            self._pending_inflight = None
+        assert target_id is not None
         errors: dict[str, str] = {}
         if self.adapter_stage is not None:
-            errors = self.adapter_stage.sync(hints, mode, self.engine)
+            errors = self.adapter_stage.sync(hints, inflight, self.engine)
         if commit:
             with self.newer:
                 self.adapters_id = target_id

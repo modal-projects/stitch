@@ -232,11 +232,10 @@ class Run:
         version: int = 0,
         *,
         kind: str = "gpu_delta",
-        mode: str | None = None,
         **extra,
     ) -> dict:
         """Starts or resumes the run via the Control API."""
-        return self.client().start(version, kind=kind, mode=mode, **extra)
+        return self.client().start(version, kind=kind, **extra)
 
     def publish_version(
         self,
@@ -258,33 +257,38 @@ class Run:
 
     def publish_adapter(
         self,
-        path: str,
         *,
-        mode: str,
-        start: int = -1,
-        start_id: str,
+        path: str | None = None,
+        lora_name: str | None = None,
+        weight_version: str | None = None,
         withdrawn: bool = False,
+        start: int = -1,
+        start_id: str | None = None,
     ) -> dict:
-        """Publishes or withdraws one multi-LoRA adapter and waits for the barrier."""
+        """Publishes or withdraws one multi-LoRA adapter (inflight or snapshot) and waits for the barrier."""
         return self.client().publish_adapter(
-            path,
-            mode=mode,
+            path=path,
+            lora_name=lora_name,
+            weight_version=weight_version,
+            withdrawn=withdrawn,
             start=start,
             start_id=start_id,
-            withdrawn=withdrawn,
         )
 
     def withdraw_adapter(
         self,
-        path: str,
         *,
-        mode: str,
+        path: str | None = None,
+        lora_name: str | None = None,
         start: int = -1,
-        start_id: str,
+        start_id: str | None = None,
     ) -> dict:
         """Withdraws (unloads) one multi-LoRA adapter across serving engines."""
         return self.client().withdraw_adapter(
-            path, mode=mode, start=start, start_id=start_id
+            path=path,
+            lora_name=lora_name,
+            start=start,
+            start_id=start_id,
         )
 
     def stop(

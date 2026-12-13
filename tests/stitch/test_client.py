@@ -59,13 +59,24 @@ def test_stitch_client_routes_payloads_and_run_convenience_methods(monkeypatch):
         if path == "/info":
             return 200, {"inference_url": "https://pool.modal.run"}
         if path.startswith("/status"):
-            return 200, {"head": 1, "mode": "in_place", "engines": []}
+            return 200, {
+                "head": 1,
+                "adapters_active": True,
+                "inflight_adapters": {},
+                "engines": [],
+            }
         if path == "/start":
             return 200, {"start_id": "sid-1", "inference_url": "https://pool.modal.run"}
         if path == "/versions":
             return 200, {"version": body["version"], "engines": {}}
         if path == "/adapters":
-            return 200, {"seq": 1, "path": body["path"], "withdrawn": body["withdrawn"]}
+            return 200, {
+                "seq": 1,
+                "path": body["path"],
+                "lora_name": body["lora_name"],
+                "weight_version": body["weight_version"],
+                "withdrawn": body["withdrawn"],
+            }
         if path == "/steps":
             return 200, {}
         if path == "/load":
@@ -81,7 +92,6 @@ def test_stitch_client_routes_payloads_and_run_convenience_methods(monkeypatch):
             start=-1, start_id="sid-1", head=-1, publication={"kind": "adapters"}
         )
         assert client.start(-1, kind="adapters")["start_id"] == "sid-1"
-        client.start(-1, kind="adapters", mode="snapshot")
         client.start(0, kind="lora", lora_name="m", path="v0")
         client.start(0, manifest="s0/v0/manifest.json")
         client.publish_version(
@@ -89,11 +99,22 @@ def test_stitch_client_routes_payloads_and_run_convenience_methods(monkeypatch):
         )
         client.publish_version(5, base_version=2, start=0, start_id="sid-1")
         client.publish_adapter(
-            "a/sampler_weights/latest", mode="in_place", start_id="sid-1"
+            path="a/sampler_weights/.v1.c1",
+            lora_name="a@@inflight",
+            weight_version="1",
+            start_id="sid-1",
+        )
+        client.withdraw_adapter(lora_name="a@@inflight", start_id="sid-1")
+        client.publish_adapter(
+            path="b/sampler_weights/.snap1.c1",
+            start_id="sid-1",
         )
         client.withdraw_adapter(
-            "a/sampler_weights/latest", mode="in_place", start_id="sid-1"
+            path="b/sampler_weights/.snap1.c1",
+            start_id="sid-1",
         )
+        with pytest.raises(ValueError, match="start_id"):
+            client.publish_adapter(path="a/sampler_weights/.v1.c1")
         assert client.report_steps(1.5, 0.2, 64) == {}
         assert client.report_load(64, held=2.5, lifetime=12.0)["capacity"] == 32
         assert client.report_load()["capacity"] == 32
@@ -112,67 +133,82 @@ def test_stitch_client_routes_payloads_and_run_convenience_methods(monkeypatch):
         )
         assert seen[3][3] == {
             "version": -1,
-            "publication": {"kind": "adapters", "mode": "in_place"},
+            "publication": {"kind": "adapters"},
         }
         assert seen[4][3] == {
-            "version": -1,
-            "publication": {"kind": "adapters", "mode": "snapshot"},
-        }
-        assert seen[5][3] == {
             "version": 0,
             "publication": {"kind": "lora", "lora_name": "m", "path": "v0"},
         }
-        assert seen[6][3] == {
+        assert seen[5][3] == {
             "version": 0,
             "publication": {"manifest": "s0/v0/manifest.json"},
         }
-        assert seen[7][3] == {
+        assert seen[6][3] == {
             "version": 1,
             "base_version": 0,
             "start": 0,
             "start_id": "sid-1",
             "publication": {"manifest": "m1"},
         }
-        assert seen[8][3] == {
+        assert seen[7][3] == {
             "version": 5,
             "base_version": 2,
             "start": 0,
             "start_id": "sid-1",
         }
-        assert seen[9][3] == {
-            "path": "a/sampler_weights/latest",
-            "mode": "in_place",
+        assert seen[8][3] == {
+            "path": "a/sampler_weights/.v1.c1",
+            "lora_name": "a@@inflight",
+            "weight_version": "1",
             "withdrawn": False,
             "start": -1,
             "start_id": "sid-1",
         }
-        assert seen[10][3] == {
-            "path": "a/sampler_weights/latest",
-            "mode": "in_place",
+        assert seen[9][3] == {
+            "path": None,
+            "lora_name": "a@@inflight",
+            "weight_version": None,
             "withdrawn": True,
             "start": -1,
             "start_id": "sid-1",
         }
-        assert seen[11][3] == {"seconds": 1.5, "waited": 0.2, "consumed": 64}
-        assert seen[12][3] == {"produced": 64, "held": 2.5, "lifetime": 12.0}
-        assert seen[13][3] == {}
+        assert seen[10][3] == {
+            "path": "b/sampler_weights/.snap1.c1",
+            "lora_name": None,
+            "weight_version": None,
+            "withdrawn": False,
+            "start": -1,
+            "start_id": "sid-1",
+        }
+        assert seen[11][3] == {
+            "path": "b/sampler_weights/.snap1.c1",
+            "lora_name": None,
+            "weight_version": None,
+            "withdrawn": True,
+            "start": -1,
+            "start_id": "sid-1",
+        }
+        assert seen[12][3] == {"seconds": 1.5, "waited": 0.2, "consumed": 64}
+        assert seen[13][3] == {"produced": 64, "held": 2.5, "lifetime": 12.0}
+        assert seen[14][3] == {}
 
         # Run convenience methods delegate to StitchClient (status() with query args uses HTTP).
         run = Run(url=url, app_name="stitch-r1")
         assert run.info()["inference_url"] == "https://pool.modal.run"
         assert run.status(start=-1)["head"] == 1
-        assert run.start(-1, kind="adapters", mode="in_place")["start_id"] == "sid-1"
+        assert run.start(-1, kind="adapters")["start_id"] == "sid-1"
         assert run.publish_version(1, start=0, start_id="sid-1")["version"] == 1
         assert (
             run.publish_adapter(
-                "m/sampler_weights/latest", mode="in_place", start_id="sid-1"
+                path="m/sampler_weights/.v1.c1",
+                lora_name="m@@inflight",
+                weight_version="1",
+                start_id="sid-1",
             )["withdrawn"]
             is False
         )
         assert (
-            run.withdraw_adapter(
-                "m/sampler_weights/latest", mode="in_place", start_id="sid-1"
-            )["withdrawn"]
+            run.withdraw_adapter(lora_name="m@@inflight", start_id="sid-1")["withdrawn"]
             is True
         )
     finally:
@@ -183,21 +219,26 @@ def test_stitch_client_routes_payloads_and_run_convenience_methods(monkeypatch):
 def test_stitch_client_typed_errors():
     def handler(method, path, headers, body):
         if path == "/start":
-            return 409, {"detail": "already started in snapshot mode"}
+            return 409, {"detail": "already started for adapters"}
         if path == "/adapters":
-            return 422, {"detail": "adapter bad rejected: rank too large"}
+            return 422, {"detail": "adapter bad@@inflight rejected: rank too large"}
         return 503, {"detail": "temporarily unavailable"}
 
     server, url = _start_mock_server(handler)
     try:
         client = StitchClient(url)
         with pytest.raises(ModeConflictError) as exc_409:
-            client.start(-1, kind="adapters", mode="in_place")
+            client.start(0, kind="lora")
         assert exc_409.value.status_code == 409
-        assert "already started in snapshot mode" in exc_409.value.detail
+        assert "already started for adapters" in exc_409.value.detail
 
         with pytest.raises(AdapterRejectedError) as exc_422:
-            client.publish_adapter("bad", mode="in_place", start_id="sid-1")
+            client.publish_adapter(
+                path="bad/sampler_weights/.v1.c1",
+                lora_name="bad@@inflight",
+                weight_version="1",
+                start_id="sid-1",
+            )
         assert exc_422.value.status_code == 422
         assert "rank too large" in exc_422.value.detail
 

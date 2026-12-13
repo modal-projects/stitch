@@ -1,4 +1,3 @@
-import json
 import os
 import stat
 import threading
@@ -184,82 +183,279 @@ def test_listen_propagates_busy_and_wakes_follow(tmp_path):
     assert container.head == 1 and container.publication == pub1
 
 
-def _write_in_place_adapter(
-    vol_root: Path, model: str, commit: str, version: int
-) -> Path:
+def _write_physical_adapter(vol_root: Path, model: str, dir_name: str) -> Path:
     sw = vol_root / model / "sampler_weights"
-    d = sw / f".latest.{commit}"
+    d = sw / dir_name
     d.mkdir(parents=True, exist_ok=True)
     (d / "adapter_config.json").write_text('{"r": 8}')
-    (d / "version.json").write_text(json.dumps({"version": version}))
+    return d
+
+
+def _write_symlink_adapter(
+    vol_root: Path, model: str, link_name: str, commit: str
+) -> tuple[Path, Path]:
+    sw = vol_root / model / "sampler_weights"
+    target = _write_physical_adapter(vol_root, model, f".{link_name}.{commit}")
     tmp = sw / f".staging-{commit}"
-    tmp.symlink_to(d.name)
-    os.replace(tmp, sw / "latest")
-    return sw / "latest"
+    tmp.symlink_to(target.name)
+    link = sw / link_name
+    os.replace(tmp, link)
+    return link, target
 
 
-def test_adapter_stage_in_place_sync_replace_delete_and_fault_isolation(tmp_path):
+def test_adapter_stage_inflight_and_snapshot_sync_withdraw_and_fault_isolation(tmp_path):
     vol_root = tmp_path / "vol"
     local_root = tmp_path / "local"
     reloads = []
     stage = AdapterStage(local_root, vol_root, lambda: reloads.append(1))
     engine = _FakeEngine()
 
-    _write_in_place_adapter(vol_root, "m1", "c1", 1)
-    _write_in_place_adapter(vol_root, "bad", "c1", 1)
-    engine.reject_lora["bad/sampler_weights/latest"] = SGLangError(
-        "rank too large", status=400
-    )
+    _write_physical_adapter(vol_root, "m1", ".v1.c1")
+    _write_physical_adapter(vol_root, "bad", ".v1.c1")
+    _write_symlink_adapter(vol_root, "snap_m", "step_1", "cid123")
+    engine.reject_lora["bad@@inflight"] = SGLangError("rank too large", status=400)
 
-    # Full scan applies healthy m1 and isolates HTTP 4xx rejection on bad without raising.
-    errors = stage.sync(None, "in_place", engine)
-    assert errors == {"bad/sampler_weights/latest": "rank too large"}
+    # Full sync applies healthy inflight m1, isolates 4xx on bad, AND stages snapshot at physical .step_1.cid123!
+    errors = stage.sync(
+        None,
+        {
+            "m1@@inflight": {
+                "path": str(local_root / "m1/sampler_weights/.v1.c1"),
+                "weight_version": "1",
+            },
+            "bad@@inflight": {
+                "path": str(local_root / "bad/sampler_weights/.v1.c1"),
+                "weight_version": "1",
+            },
+        },
+        engine,
+    )
+    assert errors == {"bad@@inflight": "rank too large"}
     assert len(reloads) == 1
     assert engine.lora_updates == [
         (
-            "m1/sampler_weights/latest",
-            str(local_root / "m1/sampler_weights/.latest.c1"),
+            "m1@@inflight",
+            str(local_root / "m1/sampler_weights/.v1.c1"),
             "1",
         )
     ]
-    assert (local_root / "m1/sampler_weights/.latest.c1").is_dir()
+    assert (local_root / "m1/sampler_weights/.v1.c1").is_dir()
+    # Snapshot symlink resolved to exact physical path (.step_1.cid123), NOT symlink name!
+    assert (local_root / "snap_m/sampler_weights/.step_1.cid123").is_dir()
+    assert not (local_root / "snap_m/sampler_weights/step_1").exists()
 
-    # Deleting an adapter that was never registered (bad) does not call unload_lora.
-    (vol_root / "bad/sampler_weights/latest").unlink()
+    # Withdrawing an inflight adapter that was never registered (bad) does not call unload_lora.
     assert (
-        stage.sync([str(local_root / "bad/sampler_weights/latest")], "in_place", engine)
+        stage.sync(
+            [
+                {
+                    "path": None,
+                    "lora_name": "bad@@inflight",
+                    "weight_version": None,
+                    "withdrawn": True,
+                }
+            ],
+            None,
+            engine,
+        )
         == {}
     )
     assert engine.lora_unloads == []
 
-    # Update m1 to v2 stages new dir and removes replaced local dir c1.
-    _write_in_place_adapter(vol_root, "m1", "c2", 2)
+    # Incremental update of m1 to v2 stages new dir and prunes replaced local dir .v1.c1.
+    _write_physical_adapter(vol_root, "m1", ".v2.c2")
     errors = stage.sync(
-        [str(local_root / "m1/sampler_weights/latest")], "in_place", engine
+        [
+            {
+                "path": str(local_root / "m1/sampler_weights/.v2.c2"),
+                "lora_name": "m1@@inflight",
+                "weight_version": "2",
+                "withdrawn": False,
+            }
+        ],
+        None,
+        engine,
     )
     assert errors == {}
-    assert (local_root / "m1/sampler_weights/.latest.c2").is_dir()
-    assert not (local_root / "m1/sampler_weights/.latest.c1").exists()
+    assert (local_root / "m1/sampler_weights/.v2.c2").is_dir()
+    assert not (local_root / "m1/sampler_weights/.v1.c1").exists()
 
-    # Deleting m1 on Volume unloads it and cleans up local dir c2.
-    (vol_root / "m1/sampler_weights/latest").unlink()
+    # Incremental snapshot stage via symlink stages at physical path with zero SGLang RPC.
+    updates_before = len(engine.lora_updates)
+    _write_symlink_adapter(vol_root, "snap_m", "step_2", "cid456")
+    assert (
+        stage.sync(
+            [
+                {
+                    "path": str(local_root / "snap_m/sampler_weights/step_2"),
+                    "lora_name": None,
+                    "weight_version": None,
+                    "withdrawn": False,
+                }
+            ],
+            None,
+            engine,
+        )
+        == {}
+    )
+    assert len(engine.lora_updates) == updates_before
+    assert (local_root / "snap_m/sampler_weights/.step_2.cid456").is_dir()
+    assert not (local_root / "snap_m/sampler_weights/step_2").exists()
+
+    # Withdrawing snapshot after Volume symlink deletion still cleans up staged physical dir!
+    (vol_root / "snap_m/sampler_weights/step_2").unlink()
+    assert (
+        stage.sync(
+            [
+                {
+                    "path": str(local_root / "snap_m/sampler_weights/step_2"),
+                    "lora_name": None,
+                    "weight_version": None,
+                    "withdrawn": True,
+                }
+            ],
+            None,
+            engine,
+        )
+        == {}
+    )
+    assert not (local_root / "snap_m/sampler_weights/.step_2.cid456").exists()
+
+    # Withdrawing m1 unloads it from SGLang and cleans up local dir .v2.c2.
     errors = stage.sync(
-        [str(local_root / "m1/sampler_weights/latest")], "in_place", engine
+        [
+            {
+                "path": None,
+                "lora_name": "m1@@inflight",
+                "weight_version": None,
+                "withdrawn": True,
+            }
+        ],
+        None,
+        engine,
     )
     assert errors == {}
-    assert engine.lora_unloads == ["m1/sampler_weights/latest"]
-    assert not (local_root / "m1/sampler_weights/.latest.c2").exists()
+    assert engine.lora_unloads == ["m1@@inflight"]
+    assert not (local_root / "m1/sampler_weights/.v2.c2").exists()
+
+    # Full sync with empty inflight_adapters unloads any previously tracked inflight adapter.
+    _write_physical_adapter(vol_root, "m_stale", ".v1.c1")
+    assert (
+        stage.sync(
+            [
+                {
+                    "path": str(local_root / "m_stale/sampler_weights/.v1.c1"),
+                    "lora_name": "m_stale@@inflight",
+                    "weight_version": "1",
+                    "withdrawn": False,
+                }
+            ],
+            None,
+            engine,
+        )
+        == {}
+    )
+    assert stage.sync(None, {}, engine) == {}
+    assert "m_stale@@inflight" in engine.lora_unloads
+    assert not (local_root / "m_stale/sampler_weights/.v1.c1").exists()
 
     # Unreachable SGLang (URLError) or HTTP 5xx still propagates so dead/broken containers exit.
-    _write_in_place_adapter(vol_root, "m2", "c1", 1)
-    engine.reject_lora["m2/sampler_weights/latest"] = urllib.error.URLError("refused")
+    _write_physical_adapter(vol_root, "m2", ".v1.c1")
+    m2_hint = {
+        "path": str(local_root / "m2/sampler_weights/.v1.c1"),
+        "lora_name": "m2@@inflight",
+        "weight_version": "1",
+        "withdrawn": False,
+    }
+    engine.reject_lora["m2@@inflight"] = urllib.error.URLError("refused")
     with pytest.raises(urllib.error.URLError):
-        stage.sync([str(local_root / "m2/sampler_weights/latest")], "in_place", engine)
-    engine.reject_lora["m2/sampler_weights/latest"] = SGLangError(
-        "CUDA error", status=500
-    )
+        stage.sync([m2_hint], None, engine)
+    engine.reject_lora["m2@@inflight"] = SGLangError("CUDA error", status=500)
     with pytest.raises(SGLangError, match="CUDA error"):
-        stage.sync([str(local_root / "m2/sampler_weights/latest")], "in_place", engine)
+        stage.sync([m2_hint], None, engine)
+
+
+def test_adapter_stage_deduplicates_incremental_hints_to_latest(tmp_path):
+    vol_root = tmp_path / "vol"
+    local_root = tmp_path / "local"
+    stage = AdapterStage(local_root, vol_root, lambda: None)
+    engine = _FakeEngine()
+
+    _write_physical_adapter(vol_root, "m1", ".v1.c1")
+    _write_physical_adapter(vol_root, "m1", ".v2.c2")
+    errors = stage.sync(
+        [
+            {
+                "path": "m1/sampler_weights/.v1.c1",
+                "lora_name": "m1@@inflight",
+                "weight_version": "1",
+                "withdrawn": False,
+            },
+            {
+                "path": "m1/sampler_weights/.v2.c2",
+                "lora_name": "m1@@inflight",
+                "weight_version": "2",
+                "withdrawn": False,
+            },
+        ],
+        None,
+        engine,
+    )
+    assert errors == {}
+    assert engine.lora_updates == [
+        ("m1@@inflight", str(local_root / "m1/sampler_weights/.v2.c2"), "2")
+    ]
+    assert not (local_root / "m1/sampler_weights/.v1.c1").exists()
+
+
+def test_engine_container_merges_incremental_hints_into_pending_full_sync(tmp_path):
+    engine = _FakeEngine()
+    control = _FakeControl([])
+    container = EngineContainer(engine, control, tmp_path, lambda: None)
+
+    container._record_reply(
+        {
+            "head": -1,
+            "start_id": "s1",
+            "publication": {"kind": "adapters"},
+            "adapters_active": True,
+            "adapters_id": "aid2",
+            "adapters_seq": 0,
+            "adapter_hints": None,
+            "inflight_adapters": {
+                "t0@@inflight": {"path": "t0/sampler_weights/.v1", "weight_version": "1"}
+            },
+        }
+    )
+    # Before follow() drains the full sync, an incremental hint arrives for seq=1.
+    container._record_reply(
+        {
+            "head": -1,
+            "start_id": "s1",
+            "publication": {"kind": "adapters"},
+            "adapters_active": True,
+            "adapters_id": "aid2",
+            "adapters_seq": 1,
+            "adapter_hints": [
+                {
+                    "path": "t1/sampler_weights/.v1",
+                    "lora_name": "t1@@inflight",
+                    "weight_version": "1",
+                    "withdrawn": False,
+                },
+                {
+                    "path": None,
+                    "lora_name": "t0@@inflight",
+                    "weight_version": None,
+                    "withdrawn": True,
+                },
+            ],
+        }
+    )
+    assert container._pending_hints is None
+    assert container._pending_inflight == {
+        "t1@@inflight": {"path": "t1/sampler_weights/.v1", "weight_version": "1"}
+    }
 
 
 def test_follow_commits_adapters_seq_only_after_adapters_synced_returns(tmp_path):
@@ -285,12 +481,19 @@ def test_follow_commits_adapters_seq_only_after_adapters_synced_returns(tmp_path
     container = EngineContainer(engine, control, tmp_path, lambda: None)
     container.applied = (-1, "s1")
     container.head = -1
-    container.adapters_mode = "in_place"
+    container.adapters_active = True
     container.adapters_id = "aid1"
     container.adapters_seq = 0
     container.target_adapters_id = "aid1"
     container.target_adapters_seq = 1
-    container._pending_hints = ["/adapters/m1/sampler_weights/latest"]
+    container._pending_hints = [
+        {
+            "path": "/adapters/m1/sampler_weights/.v1.c1",
+            "lora_name": "m1@@inflight",
+            "weight_version": "1",
+            "withdrawn": False,
+        }
+    ]
 
     # Run two iterations of follow(): seq=1 commits after adapters_synced, then seq=2 exits.
     orig = control.adapters_synced
@@ -300,7 +503,14 @@ def test_follow_commits_adapters_seq_only_after_adapters_synced_returns(tmp_path
         if seq == 1:
             with container.newer:
                 container.target_adapters_seq = 2
-                container._pending_hints = ["/adapters/m2/sampler_weights/latest"]
+                container._pending_hints = [
+                    {
+                        "path": "/adapters/m2/sampler_weights/.v1.c1",
+                        "lora_name": "m2@@inflight",
+                        "weight_version": "1",
+                        "withdrawn": False,
+                    }
+                ]
                 container.newer.notify_all()
         return reply
 
@@ -413,7 +623,7 @@ def test_adapter_stage_sync_runs_concurrently_and_preserves_error_semantics(tmp_
     stage = AdapterStage(local_root, vol_root, lambda: None)
 
     for name in ("m1", "m2", "bad422"):
-        _write_in_place_adapter(vol_root, name, "c1", 1)
+        _write_physical_adapter(vol_root, name, ".v1.c1")
 
     # Barrier(2) proves m1 and m2 execute update_lora concurrently (serial execution would timeout).
     barrier = threading.Barrier(2, timeout=5.0)
@@ -422,47 +632,66 @@ def test_adapter_stage_sync_runs_concurrently_and_preserves_error_semantics(tmp_
         def update_lora(
             self, lora_name: str, lora_path: str, weight_version: str
         ) -> dict:
-            if lora_name in ("m1/sampler_weights/latest", "m2/sampler_weights/latest"):
+            if lora_name in ("m1@@inflight", "m2@@inflight"):
                 barrier.wait()
             return super().update_lora(lora_name, lora_path, weight_version)
 
     engine = _ConcurrentEngine()
-    engine.reject_lora["bad422/sampler_weights/latest"] = SGLangError(
+    engine.reject_lora["bad422@@inflight"] = SGLangError(
         "invalid lora rank", status=422
     )
 
-    errors = stage.sync(None, "in_place", engine)
-    assert errors == {"bad422/sampler_weights/latest": "invalid lora rank"}
+    errors = stage.sync(
+        None,
+        {
+            "m1@@inflight": {
+                "path": "m1/sampler_weights/.v1.c1",
+                "weight_version": "1",
+            },
+            "m2@@inflight": {
+                "path": "m2/sampler_weights/.v1.c1",
+                "weight_version": "1",
+            },
+            "bad422@@inflight": {
+                "path": "bad422/sampler_weights/.v1.c1",
+                "weight_version": "1",
+            },
+        },
+        engine,
+    )
+    assert errors == {"bad422@@inflight": "invalid lora rank"}
     assert sorted(name for name, _, _ in engine.lora_updates) == [
-        "m1/sampler_weights/latest",
-        "m2/sampler_weights/latest",
+        "m1@@inflight",
+        "m2@@inflight",
     ]
     assert sorted(stage._staged_dirs) == [
-        "m1/sampler_weights/latest",
-        "m2/sampler_weights/latest",
+        "m1@@inflight",
+        "m2@@inflight",
     ]
 
     # Fatal HTTP 500 during multi-adapter sync propagates out of the worker pool.
-    _write_in_place_adapter(vol_root, "m3", "c1", 1)
-    _write_in_place_adapter(vol_root, "m4", "c1", 1)
+    _write_physical_adapter(vol_root, "m3", ".v1.c1")
+    _write_physical_adapter(vol_root, "m4", ".v1.c1")
+    fatal_hints = [
+        {
+            "path": "m3/sampler_weights/.v1.c1",
+            "lora_name": "m3@@inflight",
+            "weight_version": "1",
+            "withdrawn": False,
+        },
+        {
+            "path": "m4/sampler_weights/.v1.c1",
+            "lora_name": "m4@@inflight",
+            "weight_version": "1",
+            "withdrawn": False,
+        },
+    ]
     fatal_engine = _FakeEngine()
-    fatal_engine.reject_lora["m4/sampler_weights/latest"] = SGLangError(
-        "engine crash", status=500
-    )
+    fatal_engine.reject_lora["m4@@inflight"] = SGLangError("engine crash", status=500)
     with pytest.raises(SGLangError, match="engine crash"):
-        stage.sync(
-            ["m3/sampler_weights/latest", "m4/sampler_weights/latest"],
-            "in_place",
-            fatal_engine,
-        )
+        stage.sync(fatal_hints, None, fatal_engine)
 
     # Fatal URLError during multi-adapter sync also propagates.
-    fatal_engine.reject_lora["m4/sampler_weights/latest"] = urllib.error.URLError(
-        "connection reset"
-    )
+    fatal_engine.reject_lora["m4@@inflight"] = urllib.error.URLError("connection reset")
     with pytest.raises(urllib.error.URLError, match="connection reset"):
-        stage.sync(
-            ["m3/sampler_weights/latest", "m4/sampler_weights/latest"],
-            "in_place",
-            fatal_engine,
-        )
+        stage.sync(fatal_hints, None, fatal_engine)

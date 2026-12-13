@@ -23,7 +23,7 @@ class StitchError(RuntimeError):
 
 
 class ModeConflictError(StitchError):
-    """HTTP 409 conflict from the control service (start, mode, or version mismatch)."""
+    """HTTP 409 conflict from the control service (start, kind, or version mismatch)."""
 
 
 class AdapterRejectedError(StitchError):
@@ -96,7 +96,7 @@ class StitchClient:
         head: int | None = None,
         publication: dict | None = None,
     ) -> dict:
-        """Returns the control service's status (head, serving, gpus, engines, mode)."""
+        """Returns the control service's status (head, serving, gpus, engines, adapters_active)."""
         params: dict[str, str] = {}
         if start is not None:
             params["start"] = str(start)
@@ -114,7 +114,6 @@ class StitchClient:
         version: int = 0,
         *,
         kind: str = "gpu_delta",
-        mode: str | None = None,
         **extra,
     ) -> dict:
         """Starts or resumes the run (`POST /start`)."""
@@ -125,19 +124,12 @@ class StitchClient:
                 body["publication"] = publication
             body.update(extra)
         elif kind == "adapters":
-            body["publication"] = {
-                "kind": "adapters",
-                "mode": mode or "in_place",
-                **extra,
-            }
+            body["publication"] = {"kind": "adapters", **extra}
+        elif kind == "gpu_delta":
+            if extra:
+                body["publication"] = dict(extra)
         else:
-            if mode is not None:
-                raise ValueError("mode is only valid when kind='adapters'")
-            if kind == "gpu_delta":
-                if extra:
-                    body["publication"] = dict(extra)
-            else:
-                body["publication"] = {"kind": kind, **extra}
+            body["publication"] = {"kind": kind, **extra}
         return self._request("POST", "/start", body)
 
     def publish_version(
@@ -162,20 +154,24 @@ class StitchClient:
 
     def publish_adapter(
         self,
-        path: str,
         *,
-        mode: str,
-        start: int = -1,
-        start_id: str,
+        path: str | None = None,
+        lora_name: str | None = None,
+        weight_version: str | None = None,
         withdrawn: bool = False,
+        start: int = -1,
+        start_id: str | None = None,
     ) -> dict:
-        """Publishes or withdraws one multi-LoRA adapter and waits for the barrier."""
+        """Publishes or withdraws one multi-LoRA adapter (inflight or snapshot) and waits for the barrier."""
+        if start_id is None:
+            raise ValueError("start_id is required")
         return self._request(
             "POST",
             "/adapters",
             {
                 "path": path,
-                "mode": mode,
+                "lora_name": lora_name,
+                "weight_version": weight_version,
                 "withdrawn": withdrawn,
                 "start": start,
                 "start_id": start_id,
@@ -184,15 +180,19 @@ class StitchClient:
 
     def withdraw_adapter(
         self,
-        path: str,
         *,
-        mode: str,
+        path: str | None = None,
+        lora_name: str | None = None,
         start: int = -1,
-        start_id: str,
+        start_id: str | None = None,
     ) -> dict:
         """Withdraws (unloads) one multi-LoRA adapter across serving engines."""
         return self.publish_adapter(
-            path, mode=mode, start=start, start_id=start_id, withdrawn=True
+            path=path,
+            lora_name=lora_name,
+            withdrawn=True,
+            start=start,
+            start_id=start_id,
         )
 
     def report_steps(self, seconds: float, waited: float, consumed: int) -> dict:

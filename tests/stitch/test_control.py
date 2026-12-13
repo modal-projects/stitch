@@ -152,81 +152,204 @@ def test_control_restart_restores_head_for_late_joiner():
     assert restarted.status()["serving"] == {5: 1}
 
 
-def test_adapter_publish_barrier_mode_ownership_and_fault_isolation():
+def test_adapter_publish_barrier_simultaneous_inflight_snapshot_and_fault_isolation():
     saved: dict = {}
     service = ControlService(_clocks(lease=2.0, patience=2.0), on_state=saved.update)
     service.started = time.monotonic() - 3.0
-    sid = service.start(-1, {"kind": "adapters", "mode": "in_place"})["start_id"]
-    assert saved["adapters_mode"] == "in_place"
+    sid = service.start(-1, {"kind": "adapters"})["start_id"]
+    assert saved["adapters_active"] is True
+    assert saved["inflight_adapters"] == {}
 
     # Engine must sync adapters_id before opening.
     r0 = service.open("e1", -1, None)
-    assert r0["open"] is False and r0["adapters_mode"] == "in_place"
+    assert r0["open"] is False and r0["adapters_active"] is True
     assert r0["adapter_hints"] is None
+    assert r0["inflight_adapters"] == {}
     aid = r0["adapters_id"]
     r1 = service.open("e1", -1, sid, adapters_seq=0, adapters_id=aid)
     assert r1["open"] is True
 
-    # Mode mismatch from trainer is refused.
-    with pytest.raises(Refused, match="does not match"):
-        service.publish_adapter("/adapters/m1/v1", "snapshot", False, -1, sid)
-
-    # Normal publish waits until engine reports adapters_synced.
-    out = {}
+    # Inflight publish waits until engine reports adapters_synced and persists inflight_adapters.
+    out: dict = {}
     t = threading.Thread(
         target=lambda: out.setdefault(
-            "ok",
+            "inflight",
             service.publish_adapter(
-                "/adapters/m1/sampler_weights/latest", "in_place", False, -1, sid
+                path="/adapters/m1/sampler_weights/.v1.c1",
+                lora_name="m1@@inflight",
+                weight_version="1",
+                withdrawn=False,
+                start_version=-1,
+                start_id=sid,
             ),
         )
     )
     t.start()
     nxt = service.next("e1", -1, -1, sid, adapters_seq=0, adapters_id=aid)
     assert nxt["adapters_seq"] == 1
-    assert nxt["adapter_hints"] == ["/adapters/m1/sampler_weights/latest"]
+    assert nxt["adapter_hints"] == [
+        {
+            "path": "/adapters/m1/sampler_weights/.v1.c1",
+            "lora_name": "m1@@inflight",
+            "weight_version": "1",
+            "withdrawn": False,
+        }
+    ]
+    assert "inflight_adapters" not in nxt
     assert service.adapters_synced("e1", 1, aid, sid) == {}
     t.join(timeout=2)
-    assert out["ok"]["seq"] == 1 and out["ok"]["engines"] == 1
+    assert out["inflight"]["seq"] == 1 and out["inflight"]["engines"] == 1
+    assert saved["inflight_adapters"] == {
+        "m1@@inflight": {
+            "path": "/adapters/m1/sampler_weights/.v1.c1",
+            "weight_version": "1",
+        }
+    }
 
-    # Bad adapter error fails ONLY that publish_adapter call; engine stays open and healthy.
-    err = {}
+    # Snapshot publish succeeds on the SAME pool without mutating inflight_adapters.
+    t_snap = threading.Thread(
+        target=lambda: out.setdefault(
+            "snap",
+            service.publish_adapter(
+                path="/adapters/m2/sampler_weights/snap1",
+                withdrawn=False,
+                start_version=-1,
+                start_id=sid,
+            ),
+        )
+    )
+    t_snap.start()
+    nxt_snap = service.next("e1", -1, -1, sid, adapters_seq=1, adapters_id=aid)
+    assert nxt_snap["adapters_seq"] == 2
+    assert nxt_snap["adapter_hints"] == [
+        {
+            "path": "/adapters/m2/sampler_weights/snap1",
+            "lora_name": None,
+            "weight_version": None,
+            "withdrawn": False,
+        }
+    ]
+    assert service.adapters_synced("e1", 2, aid, sid) == {}
+    t_snap.join(timeout=2)
+    assert out["snap"]["seq"] == 2 and out["snap"]["lora_name"] is None
+    assert list(saved["inflight_adapters"]) == ["m1@@inflight"]
+
+    # Bad inflight adapter error fails ONLY that publish_adapter call, rolls back inflight_adapters,
+    # and keeps engine open and healthy.
+    err: dict = {}
 
     def bad_pub():
         try:
             service.publish_adapter(
-                "/adapters/bad/sampler_weights/latest", "in_place", False, -1, sid
+                path="/adapters/bad/sampler_weights/.v1.c1",
+                lora_name="bad@@inflight",
+                weight_version="1",
+                withdrawn=False,
+                start_version=-1,
+                start_id=sid,
             )
         except Failed as exc:
             err["exc"] = exc
 
     t2 = threading.Thread(target=bad_pub)
     t2.start()
-    nxt2 = service.next("e1", -1, -1, sid, adapters_seq=1, adapters_id=aid)
-    assert nxt2["adapters_seq"] == 2
+    nxt2 = service.next("e1", -1, -1, sid, adapters_seq=2, adapters_id=aid)
+    assert nxt2["adapters_seq"] == 3
     assert (
         service.adapters_synced(
-            "e1", 2, aid, sid, errors={"bad/sampler_weights/latest": "rank too large"}
+            "e1", 3, aid, sid, errors={"bad@@inflight": "rank too large"}
         )
         == {}
     )
     t2.join(timeout=2)
     assert isinstance(err.get("exc"), Failed)
+    assert "bad@@inflight" in str(err["exc"])
+    assert "bad@@inflight" not in saved["inflight_adapters"]
     assert service.status()["serving"] == {-1: 1}
 
-    # Restarted Control restores adapters_mode and forces a full Volume scan (hints=None).
+    # Failing update to an EXISTING inflight adapter rolls back to its previous version!
+    err2: dict = {}
+
+    def bad_update_existing():
+        try:
+            service.publish_adapter(
+                path="/adapters/m1/sampler_weights/.v2.bad",
+                lora_name="m1@@inflight",
+                weight_version="2",
+                withdrawn=False,
+                start_version=-1,
+                start_id=sid,
+            )
+        except Failed as exc:
+            err2["exc"] = exc
+
+    t3 = threading.Thread(target=bad_update_existing)
+    t3.start()
+    nxt3 = service.next("e1", -1, -1, sid, adapters_seq=3, adapters_id=aid)
+    assert nxt3["adapters_seq"] == 4
+    service.adapters_synced("e1", 4, aid, sid, errors={"m1@@inflight": "corrupt"})
+    t3.join(timeout=2)
+    assert isinstance(err2.get("exc"), Failed)
+    assert saved["inflight_adapters"]["m1@@inflight"] == {
+        "path": "/adapters/m1/sampler_weights/.v1.c1",
+        "weight_version": "1",
+    }
+
+    # Restarted Control restores adapters_active + inflight_adapters and forces a full sync (hints=None).
     restarted = ControlService(_clocks(lease=2.0), state=dict(saved))
-    r_after = restarted.next("e1", -1, -1, sid, adapters_seq=2, adapters_id=aid)
-    assert r_after["adapters_mode"] == "in_place"
+    r_after = restarted.next("e1", -1, -1, sid, adapters_seq=4, adapters_id=aid)
+    assert r_after["adapters_active"] is True
     assert r_after["adapters_id"] != aid
     assert r_after["adapter_hints"] is None
+    assert r_after["inflight_adapters"] == {
+        "m1@@inflight": {
+            "path": "/adapters/m1/sampler_weights/.v1.c1",
+            "weight_version": "1",
+        }
+    }
+
+
+def test_publish_adapter_validation_rules():
+    service = ControlService(_clocks(lease=2.0))
+    sid = service.start(-1, {"kind": "adapters"})["start_id"]
+
+    # Missing path when not withdrawn
+    with pytest.raises(Refused, match="path is required"):
+        service.publish_adapter(
+            path=None, lora_name="m1@@inflight", weight_version="1", start_id=sid
+        )
+    # Missing weight_version when lora_name is set and not withdrawn
+    with pytest.raises(Refused, match="weight_version is required"):
+        service.publish_adapter(
+            path="/adapters/m1/.v1",
+            lora_name="m1@@inflight",
+            weight_version=None,
+            start_id=sid,
+        )
+    # Withdrawn requires at least one of lora_name or path
+    with pytest.raises(Refused, match="at least one of lora_name or path"):
+        service.publish_adapter(withdrawn=True, start_id=sid)
+    # Blank/empty strings are refused
+    with pytest.raises(Refused, match="path must be a non-empty string"):
+        service.publish_adapter(path="   ", start_id=sid)
+    with pytest.raises(Refused, match="lora_name must be a non-empty string"):
+        service.publish_adapter(
+            path="/adapters/m1/.v1", lora_name="", weight_version="1", start_id=sid
+        )
+    with pytest.raises(Refused, match="weight_version must be a non-empty string"):
+        service.publish_adapter(
+            path="/adapters/m1/.v1",
+            lora_name="m1@@inflight",
+            weight_version="",
+            start_id=sid,
+        )
+    with pytest.raises(Refused, match="start_id is required"):
+        service.publish_adapter(path="/adapters/m1/.v1", start_id="")
 
 
 def test_next_uses_adapters_seen_so_listen_does_not_requeue_hints():
     service = ControlService(_clocks(lease=0.05))
-    start_id = service.start(-1, publication={"kind": "adapters", "mode": "in_place"})[
-        "start_id"
-    ]
+    start_id = service.start(-1, publication={"kind": "adapters"})["start_id"]
     opened = service.open("e1", -1, start_id)
     aid = opened["adapters_id"]
     service.open("e1", -1, start_id, adapters_seq=0, adapters_id=aid)
@@ -235,7 +358,14 @@ def test_next_uses_adapters_seen_so_listen_does_not_requeue_hints():
     results = []
     t = threading.Thread(
         target=lambda: results.append(
-            service.publish_adapter("/adapters/m1", "in_place", False, -1, start_id)
+            service.publish_adapter(
+                path="/adapters/m1/.v1",
+                lora_name="m1@@inflight",
+                weight_version="1",
+                withdrawn=False,
+                start_version=-1,
+                start_id=start_id,
+            )
         )
     )
     t.start()
@@ -245,7 +375,14 @@ def test_next_uses_adapters_seen_so_listen_does_not_requeue_hints():
     # (adapters_seq=0, adapters_seen=1): Control must not replay m1's hint.
     r1 = service.next("e1", -1, -1, start_id, adapters_seq=0, adapters_id=aid)
     assert r1["adapters_seq"] == 1
-    assert r1["adapter_hints"] == ["/adapters/m1"]
+    assert r1["adapter_hints"] == [
+        {
+            "path": "/adapters/m1/.v1",
+            "lora_name": "m1@@inflight",
+            "weight_version": "1",
+            "withdrawn": False,
+        }
+    ]
 
     r2 = service.next(
         "e1",
@@ -282,14 +419,14 @@ def test_report_load_and_serving_aggregate():
     assert service.load() == {"running": 24, "queued": 2, "slots": 32}
 
 
-@pytest.mark.parametrize("mode", ["in_place", "snapshot"])
-def test_start_adapters_idempotent_returns_same_start_id(mode):
+def test_start_adapters_idempotent_returns_same_start_id():
     persisted: list[dict] = []
     service = ControlService(_clocks(lease=2.0), on_state=persisted.append)
-    first = service.start(-1, {"kind": "adapters", "mode": mode})
+    first = service.start(-1, {"kind": "adapters"})
     sid = first["start_id"]
     assert first["head"] == -1
-    assert first["adapters_mode"] == mode
+    assert first["adapters_active"] is True
+    assert first["inflight_adapters"] == {}
     assert len(persisted) == 1
 
     # Engine opens under the initial start_id.
@@ -297,60 +434,38 @@ def test_start_adapters_idempotent_returns_same_start_id(mode):
     aid = r0["adapters_id"]
     assert service.open("e1", -1, sid, adapters_seq=0, adapters_id=aid)["open"] is True
 
-    # Repeat /start with matching (version, mode) is idempotent and preserves open engines.
-    second = service.start(-1, {"kind": "adapters", "mode": mode})
+    # Repeat /start with matching (version=-1, kind="adapters") is idempotent and preserves open engines.
+    second = service.start(-1, {"kind": "adapters"})
     assert second["start_id"] == sid
     assert second["head"] == -1
-    assert second["adapters_mode"] == mode
+    assert second["adapters_active"] is True
     assert second["serving"] == {-1: 1}
     assert len(persisted) == 1
     assert "exit" not in service.next(
         "e1", -1, -1, sid, adapters_seq=0, adapters_id=aid
     )
 
-    # Omitting mode defaults to "snapshot" and matches an active snapshot pool.
-    if mode == "snapshot":
-        third = service.start(-1, {"kind": "adapters"})
-        assert third["start_id"] == sid
 
-
-def test_start_adapters_refuses_mode_kind_version_mismatch_and_invalid_mode():
-    # Invalid adapter mode on a fresh pool must fail without mutating start state.
+def test_start_adapters_refuses_kind_and_version_mismatch():
     fresh = ControlService(_clocks(lease=2.0))
-    with pytest.raises(Refused, match="not one of"):
-        fresh.start(-1, {"kind": "adapters", "mode": "bogus"})
-    assert fresh.start_id is None
-    assert fresh.adapters_mode is None
-
-    # Active in_place adapters pool rejects snapshot, version change, and non-adapters kinds.
-    sid = fresh.start(-1, {"kind": "adapters", "mode": "in_place"})["start_id"]
-    with pytest.raises(Refused, match="in_place.*snapshot"):
-        fresh.start(-1, {"kind": "adapters", "mode": "snapshot"})
-    with pytest.raises(Refused, match="in_place.*snapshot"):
-        fresh.start(-1, {"kind": "adapters"})
+    sid = fresh.start(-1, {"kind": "adapters"})["start_id"]
     with pytest.raises(Refused, match="version -1.*version 0"):
-        fresh.start(0, {"kind": "adapters", "mode": "in_place"})
-    with pytest.raises(Refused, match="in_place.*'lora'"):
+        fresh.start(0, {"kind": "adapters"})
+    with pytest.raises(Refused, match="adapters.*'lora'"):
         fresh.start(0, {"kind": "lora", "lora_name": "m", "path": "v0"})
-    with pytest.raises(Refused, match="in_place.*None"):
+    with pytest.raises(Refused, match="adapters.*None"):
         fresh.start(0, {"manifest": "m0"})
-    with pytest.raises(Refused, match="in_place.*None"):
+    with pytest.raises(Refused, match="adapters.*None"):
         fresh.start(-1, None)
     assert fresh.start_id == sid
-
-    # Active snapshot pool rejects in_place.
-    snap = ControlService(_clocks(lease=2.0))
-    snap.start(-1, {"kind": "adapters", "mode": "snapshot"})
-    with pytest.raises(Refused, match="snapshot.*in_place"):
-        snap.start(-1, {"kind": "adapters", "mode": "in_place"})
 
     # Active non-adapters pool rejects switching to adapters, while still supporting resume.
     lora_run = ControlService(_clocks(lease=2.0))
     sid_lora = lora_run.start(0, {"kind": "lora", "lora_name": "m", "path": "v0"})[
         "start_id"
     ]
-    with pytest.raises(Refused, match="'lora'.*adapters mode 'in_place'"):
-        lora_run.start(-1, {"kind": "adapters", "mode": "in_place"})
+    with pytest.raises(Refused, match="'lora'.*adapters"):
+        lora_run.start(-1, {"kind": "adapters"})
     resumed_sid = lora_run.start(0, {"kind": "lora", "lora_name": "m", "path": "v0"})[
         "start_id"
     ]
@@ -360,25 +475,24 @@ def test_start_adapters_refuses_mode_kind_version_mismatch_and_invalid_mode():
 def test_start_adapters_idempotency_and_conflicts_survive_control_restart():
     saved: dict = {}
     service = ControlService(_clocks(lease=2.0), on_state=saved.update)
-    sid = service.start(-1, {"kind": "adapters", "mode": "in_place"})["start_id"]
+    sid = service.start(-1, {"kind": "adapters"})["start_id"]
     assert saved == {
         "start_version": -1,
         "start_id": sid,
         "head": -1,
-        "publication": {"kind": "adapters", "mode": "in_place"},
-        "adapters_mode": "in_place",
+        "publication": {"kind": "adapters"},
+        "adapters_active": True,
+        "inflight_adapters": {},
     }
 
     restarted = ControlService(_clocks(lease=2.0), state=dict(saved))
-    repeated = restarted.start(-1, {"kind": "adapters", "mode": "in_place"})
+    repeated = restarted.start(-1, {"kind": "adapters"})
     assert repeated["start_id"] == sid
-    assert repeated["adapters_mode"] == "in_place"
+    assert repeated["adapters_active"] is True
 
-    with pytest.raises(Refused, match="in_place.*snapshot"):
-        restarted.start(-1, {"kind": "adapters", "mode": "snapshot"})
     with pytest.raises(Refused, match="version -1.*version 0"):
-        restarted.start(0, {"kind": "adapters", "mode": "in_place"})
-    with pytest.raises(Refused, match="in_place.*'lora'"):
+        restarted.start(0, {"kind": "adapters"})
+    with pytest.raises(Refused, match="adapters.*'lora'"):
         restarted.start(0, {"kind": "lora", "lora_name": "m", "path": "v0"})
 
 
@@ -390,7 +504,7 @@ def test_concurrent_start_adapters_returns_single_start_id():
 
     def caller():
         barrier.wait()
-        reply = service.start(-1, {"kind": "adapters", "mode": "in_place"})
+        reply = service.start(-1, {"kind": "adapters"})
         with lock:
             start_ids.append(reply["start_id"])
 
@@ -406,25 +520,46 @@ def test_concurrent_start_adapters_returns_single_start_id():
 def test_concurrent_multi_trainer_publish_adapters_isolates_coalesced_errors():
     service = ControlService(_clocks(lease=2.0, patience=2.0))
     service.started = time.monotonic() - 3.0
-    sid = service.start(-1, {"kind": "adapters", "mode": "in_place"})["start_id"]
+    sid = service.start(-1, {"kind": "adapters"})["start_id"]
     aid = service.open("e1", -1, None)["adapters_id"]
     assert service.open("e1", -1, sid, adapters_seq=0, adapters_id=aid)["open"] is True
 
-    # Trainer A publishes a bad adapter (seq=1) and Trainer B publishes a healthy adapter (seq=2)
-    # concurrently before e1 polls next(), so e1 coalesces both into a single sync up to seq=2.
+    # Trainer A publishes a bad inflight adapter (seq=1) and Trainer B publishes a healthy inflight
+    # adapter (seq=2) + Trainer S publishes a bad snapshot (seq=3) concurrently before e1 polls next().
     outcomes: dict[str, object] = {}
 
-    def pub(name: str, path: str):
+    def pub(name: str, **kwargs):
         try:
-            outcomes[name] = service.publish_adapter(path, "in_place", False, -1, sid)
+            outcomes[name] = service.publish_adapter(
+                withdrawn=False, start_version=-1, start_id=sid, **kwargs
+            )
         except Exception as exc:
             outcomes[name] = exc
 
     ta = threading.Thread(
-        target=pub, args=("a", "/adapters/r1/bad_a/sampler_weights/latest")
+        target=pub,
+        kwargs={
+            "name": "a",
+            "path": "/adapters/r1/bad_a/sampler_weights/.v1.c1",
+            "lora_name": "bad_a@@inflight",
+            "weight_version": "1",
+        },
     )
     tb = threading.Thread(
-        target=pub, args=("b", "/adapters/r1/good_b/sampler_weights/latest")
+        target=pub,
+        kwargs={
+            "name": "b",
+            "path": "/adapters/r1/good_b/sampler_weights/.v1.c1",
+            "lora_name": "good_b@@inflight",
+            "weight_version": "1",
+        },
+    )
+    ts = threading.Thread(
+        target=pub,
+        kwargs={
+            "name": "snap_bad",
+            "path": "/adapters/r1/snap_bad/sampler_weights/s1",
+        },
     )
     ta.start()
     while service.adapters_seq < 1:
@@ -432,69 +567,89 @@ def test_concurrent_multi_trainer_publish_adapters_isolates_coalesced_errors():
     tb.start()
     while service.adapters_seq < 2:
         time.sleep(0.005)
+    ts.start()
+    while service.adapters_seq < 3:
+        time.sleep(0.005)
 
     nxt = service.next("e1", -1, -1, sid, adapters_seq=0, adapters_id=aid)
-    assert nxt["adapters_seq"] == 2
-    assert nxt["adapter_hints"] == [
-        "/adapters/r1/bad_a/sampler_weights/latest",
-        "/adapters/r1/good_b/sampler_weights/latest",
+    assert nxt["adapters_seq"] == 3
+    assert [h["lora_name"] or h["path"] for h in nxt["adapter_hints"]] == [
+        "bad_a@@inflight",
+        "good_b@@inflight",
+        "/adapters/r1/snap_bad/sampler_weights/s1",
     ]
     assert (
         service.adapters_synced(
             "e1",
-            2,
+            3,
             aid,
             sid,
-            errors={"bad_a/sampler_weights/latest": "rank too large"},
+            errors={
+                "bad_a@@inflight": "rank too large",
+                "snap_bad/sampler_weights/s1": "missing dir",
+            },
         )
         == {}
     )
     ta.join(timeout=2)
     tb.join(timeout=2)
+    ts.join(timeout=2)
     assert isinstance(outcomes["a"], Failed)
-    assert "bad_a" in str(outcomes["a"])
+    assert "bad_a@@inflight" in str(outcomes["a"])
+    assert "missing dir" not in str(outcomes["a"])
     assert isinstance(outcomes["b"], dict)
     assert outcomes["b"]["seq"] == 2 and outcomes["b"]["engines"] == 1
+    assert isinstance(outcomes["snap_bad"], Failed)
+    assert "missing dir" in str(outcomes["snap_bad"])
+    assert "rank too large" not in str(outcomes["snap_bad"])
 
-    # When two concurrent adapters both fail in one coalesced batch, each trainer gets only its own error.
+    # Deduplication keeps ONLY the latest hint per lora_name when multiple updates coalesce.
     outcomes.clear()
     tc = threading.Thread(
-        target=pub, args=("c", "/adapters/r1/bad_c/sampler_weights/latest")
-    )
-    td = threading.Thread(
-        target=pub, args=("d", "/adapters/r1/bad_d/sampler_weights/latest")
-    )
-    tc.start()
-    while service.adapters_seq < 3:
-        time.sleep(0.005)
-    td.start()
-    while service.adapters_seq < 4:
-        time.sleep(0.005)
-
-    nxt2 = service.next("e1", -1, -1, sid, adapters_seq=2, adapters_id=aid)
-    assert nxt2["adapters_seq"] == 4
-    service.adapters_synced(
-        "e1",
-        4,
-        aid,
-        sid,
-        errors={
-            "bad_c/sampler_weights/latest": "bad c",
-            "bad_d/sampler_weights/latest": "bad d",
+        target=pub,
+        kwargs={
+            "name": "c",
+            "path": "/adapters/r1/m_dup/sampler_weights/.v1.c1",
+            "lora_name": "m_dup@@inflight",
+            "weight_version": "1",
         },
     )
+    td = threading.Thread(
+        target=pub,
+        kwargs={
+            "name": "d",
+            "path": "/adapters/r1/m_dup/sampler_weights/.v2.c2",
+            "lora_name": "m_dup@@inflight",
+            "weight_version": "2",
+        },
+    )
+    tc.start()
+    while service.adapters_seq < 4:
+        time.sleep(0.005)
+    td.start()
+    while service.adapters_seq < 5:
+        time.sleep(0.005)
+
+    nxt2 = service.next("e1", -1, -1, sid, adapters_seq=3, adapters_id=aid)
+    assert nxt2["adapters_seq"] == 5
+    assert nxt2["adapter_hints"] == [
+        {
+            "path": "/adapters/r1/m_dup/sampler_weights/.v2.c2",
+            "lora_name": "m_dup@@inflight",
+            "weight_version": "2",
+            "withdrawn": False,
+        }
+    ]
+    service.adapters_synced("e1", 5, aid, sid)
     tc.join(timeout=2)
     td.join(timeout=2)
-    assert isinstance(outcomes["c"], Failed)
-    assert "bad c" in str(outcomes["c"]) and "bad d" not in str(outcomes["c"])
-    assert isinstance(outcomes["d"], Failed)
-    assert "bad d" in str(outcomes["d"]) and "bad c" not in str(outcomes["d"])
+    assert isinstance(outcomes["c"], dict) and isinstance(outcomes["d"], dict)
 
 
 def test_continuous_multi_trainer_adapter_progress_resets_patience():
     service = ControlService(_clocks(lease=2.0, patience=0.12))
     service.started = time.monotonic() - 3.0
-    sid = service.start(-1, {"kind": "adapters", "mode": "in_place"})["start_id"]
+    sid = service.start(-1, {"kind": "adapters"})["start_id"]
     aid = service.open("e1", -1, None)["adapters_id"]
     assert service.open("e1", -1, sid, adapters_seq=0, adapters_id=aid)["open"] is True
 
@@ -502,13 +657,14 @@ def test_continuous_multi_trainer_adapter_progress_resets_patience():
     for idx in range(1, 3):
         t = threading.Thread(
             target=service.publish_adapter,
-            args=(
-                f"/adapters/m{idx}/sampler_weights/latest",
-                "in_place",
-                False,
-                -1,
-                sid,
-            ),
+            kwargs={
+                "path": f"/adapters/m{idx}/sampler_weights/.v1.c1",
+                "lora_name": f"m{idx}@@inflight",
+                "weight_version": "1",
+                "withdrawn": False,
+                "start_version": -1,
+                "start_id": sid,
+            },
         )
         t.start()
         threads.append(t)
@@ -521,7 +677,14 @@ def test_continuous_multi_trainer_adapter_progress_resets_patience():
     assert service.adapters_synced("e1", 1, aid, sid) == {}
     t3 = threading.Thread(
         target=service.publish_adapter,
-        args=("/adapters/m3/sampler_weights/latest", "in_place", False, -1, sid),
+        kwargs={
+            "path": "/adapters/m3/sampler_weights/.v1.c1",
+            "lora_name": "m3@@inflight",
+            "weight_version": "1",
+            "withdrawn": False,
+            "start_version": -1,
+            "start_id": sid,
+        },
     )
     t3.start()
     threads.append(t3)
@@ -565,9 +728,9 @@ def test_status_reports_serving_gpu_counts_and_survives_heartbeat():
     assert restarted.status()["gpus"] == {"NVIDIA B300 SXM6 AC": 1}
 
 
-def test_status_exposes_engines_list_and_mode_compatibly():
+def test_status_exposes_engines_list_and_adapters_active():
     service = ControlService(_clocks(lease=5.0))
-    sid = service.start(-1, {"kind": "adapters", "mode": "in_place"})["start_id"]
+    sid = service.start(-1, {"kind": "adapters"})["start_id"]
     aid = service.open("e1", -1, None, gpu="NVIDIA B200")["adapters_id"]
     assert (
         service.open("e1", -1, sid, adapters_seq=0, adapters_id=aid, gpu="NVIDIA B200")[
@@ -579,8 +742,10 @@ def test_status_exposes_engines_list_and_mode_compatibly():
     assert service.open("e2", -1, None, gpu="NVIDIA H200")["open"] is False
 
     st = service.status()
-    assert st["mode"] == "in_place"
-    assert st["adapters_mode"] == "in_place"
+    assert st["adapters_active"] is True
+    assert st["inflight_adapters"] == {}
+    assert "mode" not in st
+    assert "adapters_mode" not in st
     assert st["serving"] == {-1: 1}
     assert st["catching_up"] == 1
     assert st["gpus"] == {"NVIDIA B200": 1}

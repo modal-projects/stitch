@@ -246,11 +246,12 @@ class Control:
         def adapters(body: dict) -> dict:
             try:
                 return service.publish_adapter(
-                    body["path"],
-                    body.get("mode", "snapshot"),
-                    bool(body.get("withdrawn", False)),
-                    int(body["start"]),
-                    body["start_id"],
+                    path=body.get("path"),
+                    lora_name=body.get("lora_name"),
+                    weight_version=body.get("weight_version"),
+                    withdrawn=bool(body.get("withdrawn", False)),
+                    start_version=int(body.get("start", -1)),
+                    start_id=body.get("start_id", ""),
                 )
             except Refused as error:
                 raise HTTPException(409, str(error)) from None

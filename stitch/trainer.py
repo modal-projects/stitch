@@ -1,6 +1,5 @@
 """Trainer-side Modal hooks used with Stitch."""
 
-import json
 import logging
 import os
 import queue
@@ -13,7 +12,6 @@ from pathlib import Path
 
 import modal
 
-from stitch.control import ADAPTER_MODES
 from stitch.engine import _copy_tree_parallel
 
 logger = logging.getLogger(__name__)
@@ -142,20 +140,15 @@ def stage_adapter_dir(
     version: int,
     source_dir: str | Path,
     *,
-    mode: str = "in_place",
     keep: int = 2,
     commit_volume: str | None = None,
 ) -> str:
-    """Atomically stages PEFT adapter files into Stitch's Volume v2 layout and returns the relative path.
+    """Atomically stages PEFT adapter files into an immutable Volume v2 directory and returns the relative path.
 
-    - `in_place`: writes `.v{version:06d}-{tag}` with `version.json`, atomically repoints
-      `latest` -> `.v{version:06d}-{tag}`, prunes older `.v*` directories beyond `keep`,
-      and returns `"{adapter_id}/sampler_weights/latest"`.
-    - `snapshot`: writes immutable `{version}` with `version.json` and returns
-      `"{adapter_id}/sampler_weights/{version}"`.
+    Writes `{adapter_id}/sampler_weights/.v{version:06d}-{tag}`, prunes older `.v*`
+    directories beyond `keep`, commits `commit_volume` if given, and returns
+    `"{adapter_id}/sampler_weights/.v{version:06d}-{tag}"`.
     """
-    if mode not in ADAPTER_MODES:
-        raise ValueError(f"adapter mode {mode!r} is not one of {ADAPTER_MODES}")
     _validate_adapter_id(adapter_id)
     if isinstance(version, bool) or not isinstance(version, int) or version < 0:
         raise ValueError(f"version must be a non-negative int, got {version!r}")
@@ -172,51 +165,23 @@ def stage_adapter_dir(
 
     tag = secrets.token_hex(4)
     staging = sw / f".staging-{os.getpid()}-{tag}"
+    target = sw / f".v{version:06d}-{tag}"
     try:
         _copy_tree_parallel(src, staging)
-        (staging / "version.json").write_text(
-            json.dumps({"version": version, "adapter": adapter_id})
-        )
-        if mode == "in_place":
-            target = sw / f".v{version:06d}-{tag}"
-            os.replace(staging, target)
-            tmp_link = sw / f".link-{os.getpid()}-{tag}"
-            tmp_link.symlink_to(target.name)
-            link = sw / "latest"
-            try:
-                os.replace(tmp_link, link)
-            except BaseException:
-                tmp_link.unlink(missing_ok=True)
-                raise
-            older = [
-                entry
-                for entry in sw.iterdir()
-                if entry.is_dir() and entry.name.startswith(".v") and entry != target
-            ]
-            older.sort(key=lambda d: (d.stat().st_mtime_ns, d.name), reverse=True)
-            for stale in older[keep - 1 :]:
-                shutil.rmtree(stale, ignore_errors=True)
-            rel = f"{adapter_id}/sampler_weights/latest"
-            commit_target = link
-        else:
-            target = sw / str(version)
-            if target.exists():
-                backup = sw / f".old-{version}-{tag}"
-                os.replace(target, backup)
-                try:
-                    os.replace(staging, target)
-                except BaseException:
-                    os.replace(backup, target)
-                    raise
-                shutil.rmtree(backup, ignore_errors=True)
-            else:
-                os.replace(staging, target)
-            rel = f"{adapter_id}/sampler_weights/{version}"
-            commit_target = target
+        os.replace(staging, target)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
 
+    older = [
+        entry
+        for entry in sw.iterdir()
+        if entry.is_dir() and entry.name.startswith(".v") and entry != target
+    ]
+    older.sort(key=lambda d: (d.stat().st_mtime_ns, d.name), reverse=True)
+    for stale in older[keep - 1 :]:
+        shutil.rmtree(stale, ignore_errors=True)
+
     if commit_volume is not None:
-        _commit_adapters_volume(commit_volume, commit_target)
-    return rel
+        _commit_adapters_volume(commit_volume, target)
+    return f"{adapter_id}/sampler_weights/{target.name}"

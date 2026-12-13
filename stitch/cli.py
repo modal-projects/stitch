@@ -19,7 +19,7 @@ def _fetch_status_via_modal(run_id: str, environment: str | None) -> dict:
 
 def format_status(run_id: str, status: dict) -> str:
     """Formats a Control `/status` payload as a concise operator summary."""
-    mode = status.get("mode") or status.get("adapters_mode") or "weights"
+    mode = "adapters" if status.get("adapters_active") else "weights"
     serving = status.get("serving") or {}
     serving_total = sum(serving.values())
     serving_detail = ", ".join(f"v{v}:{n}" for v, n in sorted(serving.items()))
