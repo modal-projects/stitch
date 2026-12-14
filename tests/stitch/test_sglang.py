@@ -260,6 +260,45 @@ def test_sglang_update_and_unload_lora(monkeypatch):
     ]
 
 
+def test_sglang_multi_lora_mixed_batch_jit_warmup_runs_once_and_unloads_alias(
+    monkeypatch,
+):
+    monkeypatch.setattr("autoinference_utils.endpoint.SGLangEndpoint", MagicMock())
+    engine = SGLang(
+        "/ckpt",
+        -1,
+        8000,
+        SGLangConfig(
+            server_args={"--enable-lora": "", "--max-loras-per-batch": "8"},
+            pause_mode="in_place",
+        ),
+        60,
+        "e-mlora-jit",
+    )
+    posted: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        engine,
+        "_post",
+        lambda path, body, timeout=None: (
+            posted.append((path, body)) or {"success": True}
+        ),
+    )
+    engine.update_lora("m1@@inflight", "/adapters/m1/v1", "1")
+    assert [path for path, _ in posted] == [
+        "/update_lora_adapter",
+        "/load_lora_adapter",
+        "/generate",
+        "/unload_lora_adapter",
+    ]
+    assert posted[2][1]["lora_path"] == ["m1@@inflight", "__stitch_jit_warmup__"]
+    assert posted[3][1] == {"lora_name": "__stitch_jit_warmup__"}
+
+    # Subsequent updates skip the one-time multi-LoRA mixed-batch warmup.
+    posted.clear()
+    engine.update_lora("m2@@inflight", "/adapters/m2/v1", "1")
+    assert [path for path, _ in posted] == ["/update_lora_adapter"]
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [

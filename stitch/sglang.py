@@ -1,16 +1,21 @@
 """SGLang as Stitch's engine: one server in this container, synced through Miles gpu-delta."""
 
 import asyncio
+import contextlib
 import dataclasses
 import json
+import logging
 import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 PAUSE_MODES = ("in_place", "retract")
 
@@ -195,6 +200,8 @@ class SGLang:
     ):
         self.version, self.config, self.engine_id = version, config, engine_id
         self.admin_key = secrets.token_urlsafe(32)
+        self._multi_lora_warmup_lock = threading.Lock()
+        self._multi_lora_warmed = False
         from autoinference_utils.endpoint import SGLangEndpoint
 
         self.endpoint = SGLangEndpoint(
@@ -298,9 +305,49 @@ class SGLang:
         self.version = version
         return {"publications": len(chain), **reply["timings"]}
 
+    def _max_loras_per_batch(self) -> int:
+        raw = self.config.server_args.get("--max-loras-per-batch")
+        if raw is None:
+            return 1
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return 1
+
+    def _warm_up_multi_lora(self, lora_name: str, lora_path: str) -> None:
+        """Triggers lazy multi-LoRA mixed-batch (num_loras=2) Triton JIT once per engine."""
+        if self._multi_lora_warmed or self._max_loras_per_batch() < 2:
+            return
+        with self._multi_lora_warmup_lock:
+            if self._multi_lora_warmed:
+                return
+            self._multi_lora_warmed = True
+        alias = "__stitch_jit_warmup__"
+        alias_loaded = False
+        try:
+            self._post(
+                "/load_lora_adapter",
+                {"lora_name": alias, "lora_path": lora_path},
+            )
+            alias_loaded = True
+            self._post(
+                "/generate",
+                {
+                    "text": ["Hello", "Hello"],
+                    "lora_path": [lora_name, alias],
+                    "sampling_params": {"temperature": 1.0, "max_new_tokens": 4},
+                },
+            )
+        except Exception:
+            logger.warning("multi-LoRA JIT warmup skipped", exc_info=True)
+        finally:
+            if alias_loaded:
+                with contextlib.suppress(Exception):
+                    self._post("/unload_lora_adapter", {"lora_name": alias})
+
     def update_lora(self, lora_name: str, lora_path: str, weight_version: str) -> dict:
         """Applies or re-points one multi-LoRA adapter in place via /update_lora_adapter."""
-        return self._post(
+        reply = self._post(
             "/update_lora_adapter",
             {
                 "lora_name": lora_name,
@@ -310,6 +357,8 @@ class SGLang:
                 "pinned": False,
             },
         )
+        self._warm_up_multi_lora(lora_name, lora_path)
+        return reply
 
     def unload_lora(self, lora_name: str) -> dict:
         """Removes one multi-LoRA adapter from the engine catalog and GPU slots."""

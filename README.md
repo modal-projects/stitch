@@ -7,7 +7,7 @@ Autoscaled inference and rollout pools on Modal that follow one or more trainers
 | Mode | Weight Transport | Best For |
 | --- | --- | --- |
 | **FFT (`gpu-delta`)** | Lossless delta chains over Volume v2 (fused XOR + Zstd) | Full-weight RL (Miles / Dojo) or `--lora-merge-for-rollout` (`in_place` or `retract`) |
-| **Single-LoRA (`disk-lora`)** | Self-contained PEFT adapter snapshots uploaded via `upload_versions` | Single-trainer native LoRA RL (supports attention DP, `in_place` or `retract`) |
+| **Single-LoRA (`disk-lora`)** | Self-contained PEFT/BPXZ adapter versions committed on Volume v2 (`commit_versions`, or `upload_versions` off-Modal) | Single-trainer native LoRA RL (supports attention DP, `in_place` or `retract`) |
 | **Multi-LoRA (`adapters`)** | Unified pool supporting **inflight** (`lora_name` + `weight_version`, ms in-place updates & KV reuse) and **snapshot** (`lora_name=None`, immutable lazy-loaded paths) simultaneously | Shared multi-tenant pools: mix active RL tenants (inflight) with frozen eval/rollback checkpoints (snapshot) on one pool, with per-tenant `422` isolation |
 
 ---
@@ -98,7 +98,9 @@ print("control url:", run.url)
 
 Pass the single `run.url` to Miles via `--rollout-external-url` (Miles discovers the inference pool URL automatically via `GET /info`):
 
-- **Off-Modal trainer (or `disk-lora` anywhere)** — stages locally and pushes to Volume v2 via `batch_upload`:
+- **On-Modal trainer mounting `stitch-versions-v2` at `/versions` (recommended for both FFT `gpu-delta` and `disk-lora` — 3–5× faster than `batch_upload`):**
+  Point `--update-weight-disk-dir /versions/qwen36-rl-01` and use `--custom-update-weight-post-write-path stitch.trainer.commit_versions` so `LOCAL_RANK 0` commits directly on the mounted Volume.
+- **Off-Modal trainer (no mounted Volume)** — stages locally and pushes to Volume v2 via `batch_upload`:
   ```bash
   export MODAL_TOKEN_ID="ak-..."                 # Modal API auth for Volume upload (or run `modal setup`)
   export MODAL_TOKEN_SECRET="as-..."
@@ -112,8 +114,6 @@ Pass the single `run.url` to Miles via `--rollout-external-url` (Miles discovers
   --update-weight-disk-dir /tmp/stitch-versions \
   --custom-update-weight-post-write-path stitch.trainer.upload_versions
   ```
-- **On-Modal trainer mounting `stitch-versions-v2` at `/versions` (FFT `gpu-delta`):**
-  Point `--update-weight-disk-dir /versions/qwen36-rl-01` and use `--custom-update-weight-post-write-path stitch.trainer.commit_versions` so `LOCAL_RANK 0` commits directly on the mounted Volume.
 
 ---
 

@@ -409,7 +409,7 @@ def main(
 
     setup_name = setup or config
     e2e, run_setup = CONFIGS[config], SETUPS[setup_name]
-    use_fast_upload = e2e.served_lora if fast_upload is None else fast_upload
+    use_fast_upload = False if fast_upload is None else fast_upload
     stamp = f"{datetime.now().strftime('%m%d-%H%M%S')}-{secrets.token_hex(2)}"
     run_dir = Path(harness.DATA, "endpoint", config, stamp)
     versions_rel = f"endpoint/{config}/{stamp}/adapters"
