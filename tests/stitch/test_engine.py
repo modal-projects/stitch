@@ -203,7 +203,9 @@ def _write_symlink_adapter(
     return link, target
 
 
-def test_adapter_stage_inflight_and_snapshot_sync_withdraw_and_fault_isolation(tmp_path):
+def test_adapter_stage_inflight_and_snapshot_sync_withdraw_and_fault_isolation(
+    tmp_path,
+):
     vol_root = tmp_path / "vol"
     local_root = tmp_path / "local"
     reloads = []
@@ -213,9 +215,11 @@ def test_adapter_stage_inflight_and_snapshot_sync_withdraw_and_fault_isolation(t
     _write_physical_adapter(vol_root, "m1", ".v1.c1")
     _write_physical_adapter(vol_root, "bad", ".v1.c1")
     _write_symlink_adapter(vol_root, "snap_m", "step_1", "cid123")
+    _write_symlink_adapter(vol_root, "old_run", "stale_snap", "cid000")
     engine.reject_lora["bad@@inflight"] = SGLangError("rank too large", status=400)
 
-    # Full sync applies healthy inflight m1, isolates 4xx on bad, AND stages snapshot at physical .step_1.cid123!
+    # Full sync applies healthy inflight m1 directly from Volume (zero local copy), isolates 4xx on bad,
+    # stages ONLY explicitly tracked snapshots, and ignores unreferenced historical snapshots on Volume!
     errors = stage.sync(
         None,
         {
@@ -229,20 +233,23 @@ def test_adapter_stage_inflight_and_snapshot_sync_withdraw_and_fault_isolation(t
             },
         },
         engine,
+        snapshots=[str(local_root / "snap_m/sampler_weights/step_1")],
     )
     assert errors == {"bad@@inflight": "rank too large"}
     assert len(reloads) == 1
     assert engine.lora_updates == [
         (
             "m1@@inflight",
-            str(local_root / "m1/sampler_weights/.v1.c1"),
+            str((vol_root / "m1/sampler_weights/.v1.c1").resolve()),
             "1",
         )
     ]
-    assert (local_root / "m1/sampler_weights/.v1.c1").is_dir()
-    # Snapshot symlink resolved to exact physical path (.step_1.cid123), NOT symlink name!
+    assert not (local_root / "m1/sampler_weights/.v1.c1").exists()
+    # Tracked snapshot symlink resolved to exact physical path (.step_1.cid123), NOT symlink name!
     assert (local_root / "snap_m/sampler_weights/.step_1.cid123").is_dir()
     assert not (local_root / "snap_m/sampler_weights/step_1").exists()
+    # Unreferenced historical snapshot on Volume is NOT eagerly copied on startup!
+    assert not (local_root / "old_run").exists()
 
     # Withdrawing an inflight adapter that was never registered (bad) does not call unload_lora.
     assert (
@@ -262,7 +269,7 @@ def test_adapter_stage_inflight_and_snapshot_sync_withdraw_and_fault_isolation(t
     )
     assert engine.lora_unloads == []
 
-    # Incremental update of m1 to v2 stages new dir and prunes replaced local dir .v1.c1.
+    # Incremental update of m1 to v2 passes Volume physical path directly to SGLang with zero local copy.
     _write_physical_adapter(vol_root, "m1", ".v2.c2")
     errors = stage.sync(
         [
@@ -277,8 +284,12 @@ def test_adapter_stage_inflight_and_snapshot_sync_withdraw_and_fault_isolation(t
         engine,
     )
     assert errors == {}
-    assert (local_root / "m1/sampler_weights/.v2.c2").is_dir()
-    assert not (local_root / "m1/sampler_weights/.v1.c1").exists()
+    assert engine.lora_updates[-1] == (
+        "m1@@inflight",
+        str((vol_root / "m1/sampler_weights/.v2.c2").resolve()),
+        "2",
+    )
+    assert not (local_root / "m1/sampler_weights/.v2.c2").exists()
 
     # Incremental snapshot stage via symlink stages at physical path with zero SGLang RPC.
     updates_before = len(engine.lora_updates)
@@ -403,9 +414,10 @@ def test_adapter_stage_deduplicates_incremental_hints_to_latest(tmp_path):
     )
     assert errors == {}
     assert engine.lora_updates == [
-        ("m1@@inflight", str(local_root / "m1/sampler_weights/.v2.c2"), "2")
+        ("m1@@inflight", str((vol_root / "m1/sampler_weights/.v2.c2").resolve()), "2")
     ]
     assert not (local_root / "m1/sampler_weights/.v1.c1").exists()
+    assert not (local_root / "m1/sampler_weights/.v2.c2").exists()
 
 
 def test_engine_container_merges_incremental_hints_into_pending_full_sync(tmp_path):
@@ -423,11 +435,15 @@ def test_engine_container_merges_incremental_hints_into_pending_full_sync(tmp_pa
             "adapters_seq": 0,
             "adapter_hints": None,
             "inflight_adapters": {
-                "t0@@inflight": {"path": "t0/sampler_weights/.v1", "weight_version": "1"}
+                "t0@@inflight": {
+                    "path": "t0/sampler_weights/.v1",
+                    "weight_version": "1",
+                }
             },
+            "snapshots": ["s0/sampler_weights/.snap0"],
         }
     )
-    # Before follow() drains the full sync, an incremental hint arrives for seq=1.
+    # Before follow() drains the full sync, incremental hints arrive for seq=1.
     container._record_reply(
         {
             "head": -1,
@@ -449,6 +465,18 @@ def test_engine_container_merges_incremental_hints_into_pending_full_sync(tmp_pa
                     "weight_version": None,
                     "withdrawn": True,
                 },
+                {
+                    "path": "s1/sampler_weights/.snap1",
+                    "lora_name": None,
+                    "weight_version": None,
+                    "withdrawn": False,
+                },
+                {
+                    "path": "s0/sampler_weights/.snap0",
+                    "lora_name": None,
+                    "weight_version": None,
+                    "withdrawn": True,
+                },
             ],
         }
     )
@@ -456,6 +484,7 @@ def test_engine_container_merges_incremental_hints_into_pending_full_sync(tmp_pa
     assert container._pending_inflight == {
         "t1@@inflight": {"path": "t1/sampler_weights/.v1", "weight_version": "1"}
     }
+    assert container._pending_snapshots == {"s1/sampler_weights/.snap1"}
 
 
 def test_follow_commits_adapters_seq_only_after_adapters_synced_returns(tmp_path):
@@ -664,7 +693,7 @@ def test_adapter_stage_sync_runs_concurrently_and_preserves_error_semantics(tmp_
         "m1@@inflight",
         "m2@@inflight",
     ]
-    assert sorted(stage._staged_dirs) == [
+    assert sorted(stage._loaded_inflight) == [
         "m1@@inflight",
         "m2@@inflight",
     ]
@@ -695,3 +724,33 @@ def test_adapter_stage_sync_runs_concurrently_and_preserves_error_semantics(tmp_
     fatal_engine.reject_lora["m4@@inflight"] = urllib.error.URLError("connection reset")
     with pytest.raises(urllib.error.URLError, match="connection reset"):
         stage.sync(fatal_hints, None, fatal_engine)
+
+
+def test_adapter_stage_inflight_bpxz_reads_directly_from_volume_without_local_copy(
+    tmp_path,
+):
+    vol_root = tmp_path / "vol"
+    local_root = tmp_path / "local"
+    _write_physical_adapter(vol_root, "m1", ".v1.c1")
+    v2 = _write_physical_adapter(vol_root, "m1", ".v2.c2")
+    (v2 / "adapter_model-00000.safetensors.bpxz").write_bytes(b"BPXZ0002stub")
+
+    stage = AdapterStage(local_root, vol_root, reload=lambda: None)
+    engine = _FakeEngine()
+    errors = stage.sync(
+        [
+            {
+                "path": "m1/sampler_weights/.v2.c2",
+                "lora_name": "m1@@inflight",
+                "weight_version": "2",
+                "withdrawn": False,
+            }
+        ],
+        None,
+        engine,
+    )
+    assert errors == {}
+    assert engine.lora_updates == [
+        ("m1@@inflight", str(v2.resolve()), "2"),
+    ]
+    assert not (local_root / "m1").exists()

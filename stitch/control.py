@@ -89,6 +89,7 @@ class ControlService:
         self.start_id: str | None = None
         self.adapters_active: bool = False
         self.inflight_adapters: dict[str, dict[str, str]] = {}
+        self.snapshots: set[str] = set()
         if state:
             self.start_version = state.get("start_version")
             self.start_id = state.get("start_id")
@@ -102,12 +103,16 @@ class ControlService:
                     for k, v in raw_inflight.items()
                     if isinstance(v, dict)
                 }
+            raw_snapshots = state.get("snapshots")
+            if isinstance(raw_snapshots, list):
+                self.snapshots = {s for s in raw_snapshots if isinstance(s, str) and s}
         # Unique per Control instance so engines do a full sync after a Control restart.
         self.adapters_id: str = secrets.token_hex(8)
         self.adapters_seq: int = 0
         self._adapter_hints: list[tuple[int, dict]] = []
         self._adapter_errors: dict[int, dict[str, str]] = {}
         self._inflight_seq: dict[str, int] = {}
+        self._snapshot_seq: dict[str, int] = {}
         self.engines: dict[str, _Engine] = {}
         self.ending: dict[str, str] = {}
         self.failed: dict[str, int] = {}
@@ -411,6 +416,7 @@ class ControlService:
             "withdrawn": withdrawn,
         }
         prev_inflight: dict[str, str] | None = None
+        prev_snapshot_present = False
         with self.condition:
             self.trainer_heard = time.monotonic()
             self._check_trainer(start_version, start_id, start_version)
@@ -442,6 +448,14 @@ class ControlService:
                     }
                 self._inflight_seq[lora_name] = seq
                 changed = True
+            elif path is not None:
+                prev_snapshot_present = path in self.snapshots
+                if withdrawn:
+                    self.snapshots.discard(path)
+                else:
+                    self.snapshots.add(path)
+                self._snapshot_seq[path] = seq
+                changed = True
             if changed:
                 self._persist()
             now = time.monotonic()
@@ -452,7 +466,11 @@ class ControlService:
                     engine.adapters_behind_since = now
             self.condition.notify_all()
         return self._adapters_barrier(
-            seq, hint, start_id, prev_inflight=prev_inflight
+            seq,
+            hint,
+            start_id,
+            prev_inflight=prev_inflight,
+            prev_snapshot_present=prev_snapshot_present,
         )
 
     def status(
@@ -509,6 +527,7 @@ class ControlService:
                     "inflight_adapters": {
                         k: dict(v) for k, v in self.inflight_adapters.items()
                     },
+                    "snapshots": sorted(self.snapshots),
                 }
             )
 
@@ -556,6 +575,7 @@ class ControlService:
             reply["inflight_adapters"] = {
                 k: dict(v) for k, v in self.inflight_adapters.items()
             }
+            reply["snapshots"] = sorted(self.snapshots)
         return reply
 
     def _barrier(self, version: int, start_id: str) -> dict:
@@ -594,6 +614,7 @@ class ControlService:
         start_id: str,
         *,
         prev_inflight: dict[str, str] | None = None,
+        prev_snapshot_present: bool = False,
     ) -> dict:
         started = time.monotonic()
         path = hint["path"]
@@ -625,6 +646,15 @@ class ControlService:
                         self.inflight_adapters.pop(lora_name, None)
                     else:
                         self.inflight_adapters[lora_name] = prev_inflight
+                    self._persist()
+                elif (
+                    lora_name is None
+                    and path is not None
+                    and not withdrawn
+                    and self._snapshot_seq.get(path) == seq
+                ):
+                    if not prev_snapshot_present:
+                        self.snapshots.discard(path)
                     self._persist()
                 label = lora_name or path
                 detail = "; ".join(f"{eid}: {msg}" for eid, msg in errors.items())

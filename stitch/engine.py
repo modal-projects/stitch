@@ -166,7 +166,12 @@ class Engine(Protocol):
 
 
 class AdapterStage:
-    """Stages multi-LoRA adapters from a private Volume mount onto local disk so SGLang holds no Volume FDs."""
+    """Applies inflight LoRA updates directly from the Volume mount and stages active snapshots locally.
+
+    Inflight updates run synchronously inside ``sync()`` after ``volume.reload()`` and SGLang closes every
+    Volume FD before returning, so inflight adapters need zero local-disk copy. Snapshots are read lazily
+    during ``/generate`` and are staged to ``local_root`` so ``volume.reload()`` never sees open Volume FDs.
+    """
 
     def __init__(
         self,
@@ -177,8 +182,8 @@ class AdapterStage:
         self.local_root = Path(local_root)
         self.volume_root = Path(volume_root)
         self.reload = reload
-        # Inflight: lora_name -> currently staged local physical directory path.
-        self._staged_dirs: dict[str, Path] = {}
+        # Inflight: lora_names currently loaded on this engine.
+        self._loaded_inflight: set[str] = set()
         # Snapshot: normalized rel path -> currently staged local physical directory path.
         self._snapshot_dirs: dict[str, Path] = {}
         self._lock = threading.Lock()
@@ -251,11 +256,12 @@ class AdapterStage:
         hints: list[dict] | None,
         inflight_adapters: dict[str, dict[str, str]] | None,
         engine: Engine,
+        snapshots: list[str] | None = None,
     ) -> dict[str, str]:
-        """Reloads the adapters Volume and applies changed (or all) adapters; returns per-adapter errors."""
+        """Reloads the adapters Volume and applies changed (or all active) adapters; returns per-adapter errors."""
         self.reload()
         self.local_root.mkdir(parents=True, exist_ok=True)
-        work = self._work(hints, inflight_adapters)
+        work = self._work(hints, inflight_adapters, snapshots)
         errors: dict[str, str] = {}
         if len(work) <= 1:
             for err_key, hint in work:
@@ -284,6 +290,7 @@ class AdapterStage:
         self,
         hints: list[dict] | None,
         inflight_adapters: dict[str, dict[str, str]] | None,
+        snapshots: list[str] | None = None,
     ) -> list[tuple[str, dict]]:
         if hints is not None:
             # Deduplicate to the last hint per logical key so parallel workers never race on the same adapter.
@@ -307,7 +314,6 @@ class AdapterStage:
         # Full sync on initial open, late join, or Control restart.
         active_inflight = inflight_adapters or {}
         items: list[tuple[str, dict]] = []
-        inflight_physical: set[Path] = set()
         for lora_name, info in sorted(active_inflight.items()):
             items.append(
                 (
@@ -320,16 +326,12 @@ class AdapterStage:
                     },
                 )
             )
-            with contextlib.suppress(OSError, ValueError):
-                rel = self._rel_path(info["path"])
-                _, local_dir = self._resolve_physical_dir(self.volume_root / rel)
-                inflight_physical.add(local_dir)
 
         with self._lock:
-            staged_keys = list(self._staged_dirs)
+            loaded_keys = list(self._loaded_inflight)
             snapshot_keys = list(self._snapshot_dirs)
 
-        for existing in sorted(staged_keys):
+        for existing in sorted(loaded_keys):
             if existing not in active_inflight:
                 items.append(
                     (
@@ -343,82 +345,59 @@ class AdapterStage:
                     )
                 )
 
-        scanned_snapshots: set[str] = set()
-        if self.volume_root.exists():
-            for entry in sorted(self.volume_root.glob("*/sampler_weights/*")):
-                if entry.name.startswith("."):
-                    continue
-                if not (entry.is_dir() or entry.is_symlink()):
-                    continue
-                already_inflight = False
-                with contextlib.suppress(OSError, ValueError):
-                    _, local_dir = self._resolve_physical_dir(entry)
-                    already_inflight = local_dir in inflight_physical
-                if already_inflight:
-                    continue
-                rel = entry.relative_to(self.volume_root).as_posix()
-                scanned_snapshots.add(rel)
-                items.append(
-                    (
-                        rel,
-                        {
-                            "lora_name": None,
-                            "path": rel,
-                            "weight_version": None,
-                            "withdrawn": False,
-                        },
-                    )
+        active_snapshots: set[str] = set()
+        for raw_snap in sorted(snapshots or ()):
+            try:
+                rel = self._rel_path(raw_snap)
+            except ValueError:
+                rel = raw_snap
+            if rel in active_snapshots:
+                continue
+            active_snapshots.add(rel)
+            items.append(
+                (
+                    rel,
+                    {
+                        "lora_name": None,
+                        "path": raw_snap,
+                        "weight_version": None,
+                        "withdrawn": False,
+                    },
                 )
+            )
 
         for existing_snap in sorted(snapshot_keys):
-            if existing_snap in scanned_snapshots:
+            if existing_snap in active_snapshots:
                 continue
-            src = self.volume_root / existing_snap
-            if not src.exists() and not src.is_symlink():
-                items.append(
-                    (
-                        existing_snap,
-                        {
-                            "lora_name": None,
-                            "path": existing_snap,
-                            "weight_version": None,
-                            "withdrawn": True,
-                        },
-                    )
+            items.append(
+                (
+                    existing_snap,
+                    {
+                        "lora_name": None,
+                        "path": existing_snap,
+                        "weight_version": None,
+                        "withdrawn": True,
+                    },
                 )
+            )
         return items
 
     def _sync_inflight(self, hint: dict, engine: Engine) -> None:
         lora_name = hint["lora_name"]
         if hint.get("withdrawn"):
             with self._lock:
-                old_dir = self._staged_dirs.pop(lora_name, None)
-                still_used = old_dir is not None and (
-                    old_dir in self._staged_dirs.values()
-                    or old_dir in self._snapshot_dirs.values()
-                )
-            if old_dir is not None:
+                was_loaded = lora_name in self._loaded_inflight
+                self._loaded_inflight.discard(lora_name)
+            if was_loaded:
                 engine.unload_lora(lora_name)
-                if not still_used and old_dir.exists():
-                    shutil.rmtree(old_dir, ignore_errors=True)
             return
 
         rel = self._rel_path(hint["path"])
         weight_version = str(hint["weight_version"])
-        src_dir, local_dir = self._resolve_physical_dir(self.volume_root / rel)
-        self._copy_dir_once(src_dir, local_dir)
-        engine.update_lora(lora_name, str(local_dir), weight_version)
+        src_dir, _ = self._resolve_physical_dir(self.volume_root / rel)
+        engine.update_lora(lora_name, str(src_dir), weight_version)
         with self._lock:
-            old_dir = self._staged_dirs.get(lora_name)
-            self._staged_dirs[lora_name] = local_dir
-            prune_old = (
-                old_dir is not None
-                and old_dir != local_dir
-                and old_dir not in self._staged_dirs.values()
-                and old_dir not in self._snapshot_dirs.values()
-            )
-        if prune_old and old_dir.exists():
-            shutil.rmtree(old_dir, ignore_errors=True)
+            self._loaded_inflight.add(lora_name)
 
     def _sync_snapshot(self, hint: dict) -> None:
         rel = self._rel_path(hint["path"])
@@ -438,7 +417,7 @@ class AdapterStage:
                     k for k, v in self._snapshot_dirs.items() if v in candidates
                 ]:
                     del self._snapshot_dirs[alias]
-                in_use = set(self._staged_dirs.values())
+                in_use = set(self._snapshot_dirs.values())
             for dst in candidates:
                 if dst in in_use:
                     continue
@@ -591,6 +570,7 @@ class EngineContainer:
         self.adapters_active: bool = False
         self._pending_hints: list[dict] | None = []
         self._pending_inflight: dict[str, dict[str, str]] | None = None
+        self._pending_snapshots: set[str] | None = None
         self.newer = threading.Condition()
         self.exiting = False
 
@@ -708,6 +688,12 @@ class EngineContainer:
                     if isinstance(raw_inflight, dict)
                     else {}
                 )
+                raw_snapshots = reply.get("snapshots")
+                self._pending_snapshots = (
+                    {s for s in raw_snapshots if isinstance(s, str) and s}
+                    if isinstance(raw_snapshots, list)
+                    else set()
+                )
                 self.target_adapters_id = new_id
                 self.target_adapters_seq = new_seq
             elif new_seq > self.target_adapters_seq:
@@ -723,6 +709,13 @@ class EngineContainer:
                                     "path": h["path"],
                                     "weight_version": h["weight_version"],
                                 }
+                        elif (snap_path := h.get("path")) is not None:
+                            if self._pending_snapshots is None:
+                                self._pending_snapshots = set()
+                            if h.get("withdrawn"):
+                                self._pending_snapshots.discard(snap_path)
+                            else:
+                                self._pending_snapshots.add(snap_path)
                 self.target_adapters_seq = new_seq
 
     def _needs_adapter_sync(self) -> bool:
@@ -743,12 +736,20 @@ class EngineContainer:
                 if self._pending_inflight is None
                 else {k: dict(v) for k, v in self._pending_inflight.items()}
             )
+            snapshots = (
+                None
+                if self._pending_snapshots is None
+                else sorted(self._pending_snapshots)
+            )
             self._pending_hints = []
             self._pending_inflight = None
+            self._pending_snapshots = None
         assert target_id is not None
         errors: dict[str, str] = {}
         if self.adapter_stage is not None:
-            errors = self.adapter_stage.sync(hints, inflight, self.engine)
+            errors = self.adapter_stage.sync(
+                hints, inflight, self.engine, snapshots=snapshots
+            )
         if commit:
             with self.newer:
                 self.adapters_id = target_id

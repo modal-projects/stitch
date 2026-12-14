@@ -295,7 +295,7 @@ def test_adapter_publish_barrier_simultaneous_inflight_snapshot_and_fault_isolat
         "weight_version": "1",
     }
 
-    # Restarted Control restores adapters_active + inflight_adapters and forces a full sync (hints=None).
+    # Restarted Control restores adapters_active + inflight_adapters + snapshots and forces a full sync (hints=None).
     restarted = ControlService(_clocks(lease=2.0), state=dict(saved))
     r_after = restarted.next("e1", -1, -1, sid, adapters_seq=4, adapters_id=aid)
     assert r_after["adapters_active"] is True
@@ -307,6 +307,7 @@ def test_adapter_publish_barrier_simultaneous_inflight_snapshot_and_fault_isolat
             "weight_version": "1",
         }
     }
+    assert r_after["snapshots"] == ["/adapters/m2/sampler_weights/snap1"]
 
 
 def test_publish_adapter_validation_rules():
@@ -483,6 +484,7 @@ def test_start_adapters_idempotency_and_conflicts_survive_control_restart():
         "publication": {"kind": "adapters"},
         "adapters_active": True,
         "inflight_adapters": {},
+        "snapshots": [],
     }
 
     restarted = ControlService(_clocks(lease=2.0), state=dict(saved))
