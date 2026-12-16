@@ -55,9 +55,11 @@ SETUPS: dict[str, Setup] = {
     "glm5.3-flash-cut-nvfp4-bf16-sr": Setup(engines=2, join_at=4, resume_at=2),
     # No resume: streamed Adam state and two runs' saves outgrow the trainer's local disk.
     "dsv4.1-cut-nvfp4": Setup(engines=2, join_at=4),
+    "kimi-k3-cut-nvfp4": Setup(engines=2, join_at=4),
     "muse-spark-cut-bf16": Setup(engines=2, join_at=4, resume_at=2),
     "glm5.3-flash-cut-nvfp4-merged-lora": Setup(engines=2, join_at=4),
     "dsv4.1-cut-nvfp4-merged-lora": Setup(engines=2, join_at=4),
+    "kimi-k3-cut-nvfp4-merged-lora": Setup(engines=2, join_at=4),
     "muse-spark-cut-bf16-merged-lora": Setup(engines=2, join_at=4),
     **{
         name: Setup(engines=2, join_at=3)
