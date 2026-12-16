@@ -17,8 +17,16 @@ from stitch.engine import _copy_tree_parallel
 logger = logging.getLogger(__name__)
 
 _adapters_lock = threading.Lock()
-_last_adapters_commit_started = 0.0
-_uploaded_versions: deque[str] = deque()
+_last_adapters_commit_started: dict[str, float] = {}
+
+
+def _coarse_time() -> float:
+    # Kernel inode st_mtime uses CLOCK_REALTIME_COARSE; comparing against the same clock guarantees
+    # a write in the same coarse tick as commit() start (which may land after commit began) is never skipped.
+    if hasattr(time, "CLOCK_REALTIME_COARSE"):
+        return time.clock_gettime(time.CLOCK_REALTIME_COARSE)
+    return time.time()
+_uploaded_versions: deque[tuple[str, bool]] = deque()
 _DEFAULT_VERSIONS_KEEP = 16
 _prune_queue: queue.Queue[tuple[object, str]] = queue.Queue()
 _prune_worker_lock = threading.Lock()
@@ -53,27 +61,53 @@ def commit_versions(args, version_dir: str, rollout_engines) -> None:
         modal.Volume.from_name(os.environ["STITCH_VERSIONS_VOLUME"]).commit()
 
 
+def _remote_version_dir(args: object, local: Path, prefix: str) -> str:
+    disk_dir = (
+        args.get("update_weight_disk_dir")
+        if isinstance(args, dict)
+        else getattr(args, "update_weight_disk_dir", None)
+    )
+    rel_dir = local.name
+    if disk_dir:
+        try:
+            rel = local.resolve().relative_to(Path(disk_dir).resolve()).as_posix()
+            rel_dir = "" if rel == "." else rel
+        except ValueError:
+            pass
+    if prefix and rel_dir:
+        return f"{prefix}/{rel_dir}"
+    return prefix or rel_dir
+
+
 def upload_versions(args, version_dir: str, rollout_engines) -> None:
     """Uploads a locally staged version directory to STITCH_VERSIONS_VOLUME (Volume v2) via batch_upload."""
     if os.environ.get("LOCAL_RANK", "0") != "0":
         return
     local = Path(version_dir)
     prefix = os.environ.get("STITCH_VERSIONS_PREFIX", "").strip("/")
-    remote_dir = f"{prefix}/{local.name}" if prefix else local.name
+    remote_dir = _remote_version_dir(args, local, prefix)
     volume = modal.Volume.from_name(os.environ["STITCH_VERSIONS_VOLUME"])
     with volume.batch_upload(force=True) as batch:
         for entry in sorted(local.rglob("*")):
             if entry.is_file():
                 rel = entry.relative_to(local).as_posix()
-                batch.put_file(str(entry), f"{remote_dir}/{rel}")
-    # Each uploaded adapter version is self-contained; prune older uploads beyond the keep window
-    # so long-running LoRA jobs do not accumulate unbounded directories on the Volume.
+                dst = f"{remote_dir}/{rel}" if remote_dir else rel
+                batch.put_file(str(entry), dst)
+    # Only prune disk-lora adapter directories (never gpu-delta FFT chains), and never prune
+    # at or after the latest plain keyframe while newer BPXZ deltas still depend on it.
+    is_lora_dir = (local / "adapter_config.json").is_file()
     keep = int(os.environ.get("STITCH_VERSIONS_KEEP", str(_DEFAULT_VERSIONS_KEEP)))
-    if keep > 0:
-        if not _uploaded_versions or _uploaded_versions[-1] != remote_dir:
-            _uploaded_versions.append(remote_dir)
-        while len(_uploaded_versions) > keep:
-            stale = _uploaded_versions.popleft()
+    if is_lora_dir and keep > 0:
+        is_keyframe = not any(local.glob("*.bpxz"))
+        if not _uploaded_versions or _uploaded_versions[-1][0] != remote_dir:
+            _uploaded_versions.append((remote_dir, is_keyframe))
+        latest_kf_idx = max(
+            (i for i, (_, kf) in enumerate(_uploaded_versions) if kf),
+            default=0,
+        )
+        prune_limit = min(max(0, len(_uploaded_versions) - keep), latest_kf_idx)
+        for _ in range(prune_limit):
+            stale, _ = _uploaded_versions.popleft()
             _enqueue_prune(volume, stale)
 
 
@@ -102,16 +136,16 @@ def _latest_mtime(path: Path) -> float:
 
 def _commit_adapters_volume(volume_name: str, target: Path) -> None:
     """Coalesced Volume v2 commit covering `target` and its parent directory."""
-    global _last_adapters_commit_started
     # Volume v2 FUSE commit covers every write on this container before commit() started; skip if an earlier
-    # finished commit already covers the files and parent-dir link switch or deletion.
+    # finished commit already covers the files and parent-dir link switch or deletion (accounting for coarse mtime).
     with _adapters_lock:
         mtime = _latest_mtime(target)
-        if mtime > 0.0 and mtime < _last_adapters_commit_started:
+        last_started = _last_adapters_commit_started.get(volume_name, 0.0)
+        if mtime > 0.0 and mtime < last_started:
             return
-        started = time.time()
+        started = _coarse_time()
         modal.Volume.from_name(volume_name).commit()
-        _last_adapters_commit_started = started
+        _last_adapters_commit_started[volume_name] = started
 
 
 def commit_adapters(args, path: str, rollout_engines) -> None:

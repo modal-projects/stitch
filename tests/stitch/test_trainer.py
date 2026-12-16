@@ -152,6 +152,74 @@ def test_upload_versions_prunes_asynchronously_off_caller_thread(monkeypatch, tm
     assert max_active == 1
 
 
+def test_upload_versions_preserves_nested_stream_path_and_skips_pruning_fft(
+    monkeypatch, tmp_path
+):
+    uploaded: list[tuple[str, str]] = []
+    batch = MagicMock()
+    batch.__enter__.return_value = batch
+    batch.put_file.side_effect = lambda src, dst: uploaded.append((src, dst))
+    vol = MagicMock()
+    vol.batch_upload.return_value = batch
+    monkeypatch.setattr("stitch.trainer.modal.Volume.from_name", lambda name: vol)
+    monkeypatch.setenv("STITCH_VERSIONS_VOLUME", "stitch-versions-v2")
+    monkeypatch.setenv("STITCH_VERSIONS_PREFIX", "endpoint/run1/versions")
+    monkeypatch.setenv("STITCH_VERSIONS_KEEP", "2")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    trainer._uploaded_versions.clear()
+
+    disk_dir = tmp_path / "versions"
+    args = {"update_weight_disk_dir": str(disk_dir)}
+    for step in range(4):
+        vdir = disk_dir / "s0" / f"weight_v{step:06d}"
+        vdir.mkdir(parents=True)
+        (vdir / "manifest.json").write_text("{}")
+        upload_versions(args, str(vdir), [])
+
+    trainer._prune_queue.join()
+    assert uploaded[0][1] == "endpoint/run1/versions/s0/weight_v000000/manifest.json"
+    assert uploaded[-1][1] == "endpoint/run1/versions/s0/weight_v000003/manifest.json"
+    # FFT gpu-delta chains must NEVER be pruned by upload_versions.
+    assert vol.remove_file.call_count == 0
+
+
+def test_upload_versions_preserves_bpxz_keyframe_until_rollover(monkeypatch, tmp_path):
+    batch = MagicMock()
+    batch.__enter__.return_value = batch
+    vol = MagicMock()
+    vol.batch_upload.return_value = batch
+    monkeypatch.setattr("stitch.trainer.modal.Volume.from_name", lambda name: vol)
+    monkeypatch.setenv("STITCH_VERSIONS_VOLUME", "stitch-adapters-v2")
+    monkeypatch.setenv("STITCH_VERSIONS_PREFIX", "runs/r1/adapters")
+    monkeypatch.setenv("STITCH_VERSIONS_KEEP", "2")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    trainer._uploaded_versions.clear()
+
+    # v1=keyframe, v2..v4=BPXZ deltas -> must keep all 4 even with keep=2!
+    for step, is_delta in ((1, False), (2, True), (3, True), (4, True)):
+        d = tmp_path / f"v{step}"
+        d.mkdir()
+        (d / "adapter_config.json").write_text("{}")
+        shard = "adapter_model-00000.safetensors.bpxz" if is_delta else "adapter_model-00000.safetensors"
+        (d / shard).write_bytes(b"x")
+        upload_versions({"update_weight_disk_dir": str(tmp_path)}, str(d), [])
+    trainer._prune_queue.join()
+    assert vol.remove_file.call_count == 0
+
+    # v5=plain keyframe rollover -> prunes v1..v3, leaving v4 & v5.
+    d5 = tmp_path / "v5"
+    d5.mkdir()
+    (d5 / "adapter_config.json").write_text("{}")
+    (d5 / "adapter_model-00000.safetensors").write_bytes(b"x")
+    upload_versions({"update_weight_disk_dir": str(tmp_path)}, str(d5), [])
+    trainer._prune_queue.join()
+    assert [call.args for call in vol.remove_file.call_args_list] == [
+        ("runs/r1/adapters/v1",),
+        ("runs/r1/adapters/v2",),
+        ("runs/r1/adapters/v3",),
+    ]
+
+
 def test_commit_adapters_coalesces_and_covers_link_switches(monkeypatch, tmp_path):
     import os
     import time
@@ -159,7 +227,7 @@ def test_commit_adapters_coalesces_and_covers_link_switches(monkeypatch, tmp_pat
     vol = MagicMock()
     monkeypatch.setattr("stitch.trainer.modal.Volume.from_name", lambda name: vol)
     monkeypatch.setenv("STITCH_ADAPTERS_VOLUME", "stitch-adapters")
-    monkeypatch.setattr(trainer, "_last_adapters_commit_started", 0.0)
+    monkeypatch.setattr(trainer, "_last_adapters_commit_started", {})
 
     sw = tmp_path / "m1" / "sampler_weights"
     d1 = sw / ".latest.c1"
@@ -167,6 +235,8 @@ def test_commit_adapters_coalesces_and_covers_link_switches(monkeypatch, tmp_pat
     (d1 / "version.json").write_text('{"version": 1}')
     link = sw / "latest"
     link.symlink_to(d1.name)
+    # Wait past one coarse kernel tick so d1's mtime strictly precedes commit start.
+    time.sleep(0.02)
 
     monkeypatch.setenv("LOCAL_RANK", "1")
     commit_adapters(None, str(link), [])
@@ -209,7 +279,7 @@ def test_stage_adapter_dir_immutable_prunes_and_syncs_with_adapter_stage(
 
     vol = MagicMock()
     monkeypatch.setattr("stitch.trainer.modal.Volume.from_name", lambda name: vol)
-    monkeypatch.setattr(trainer, "_last_adapters_commit_started", 0.0)
+    monkeypatch.setattr(trainer, "_last_adapters_commit_started", {})
 
     rel1 = stage_adapter_dir(
         vol_root,
