@@ -266,6 +266,18 @@ def test_adapter_publish_barrier_simultaneous_inflight_snapshot_and_fault_isolat
     assert "bad@@inflight" in str(err["exc"])
     assert "bad@@inflight" not in saved["inflight_adapters"]
     assert service.status()["serving"] == {-1: 1}
+    # Rollback emits a compensating withdrawal hint (seq=4) so engines that succeeded never keep bad@@inflight.
+    nxt_rb = service.next("e1", -1, -1, sid, adapters_seq=3, adapters_id=aid)
+    assert nxt_rb["adapters_seq"] == 4
+    assert nxt_rb["adapter_hints"] == [
+        {
+            "path": None,
+            "lora_name": "bad@@inflight",
+            "weight_version": None,
+            "withdrawn": True,
+        }
+    ]
+    assert service.adapters_synced("e1", 4, aid, sid) == {}
 
     # Failing update to an EXISTING inflight adapter rolls back to its previous version!
     err2: dict = {}
@@ -285,19 +297,30 @@ def test_adapter_publish_barrier_simultaneous_inflight_snapshot_and_fault_isolat
 
     t3 = threading.Thread(target=bad_update_existing)
     t3.start()
-    nxt3 = service.next("e1", -1, -1, sid, adapters_seq=3, adapters_id=aid)
-    assert nxt3["adapters_seq"] == 4
-    service.adapters_synced("e1", 4, aid, sid, errors={"m1@@inflight": "corrupt"})
+    nxt3 = service.next("e1", -1, -1, sid, adapters_seq=4, adapters_id=aid)
+    assert nxt3["adapters_seq"] == 5
+    service.adapters_synced("e1", 5, aid, sid, errors={"m1@@inflight": "corrupt"})
     t3.join(timeout=2)
     assert isinstance(err2.get("exc"), Failed)
     assert saved["inflight_adapters"]["m1@@inflight"] == {
         "path": "/adapters/m1/sampler_weights/.v1.c1",
         "weight_version": "1",
     }
+    # Rollback emits a compensating hint (seq=6) restoring v1 on any engine that applied v2.
+    nxt_rb2 = service.next("e1", -1, -1, sid, adapters_seq=5, adapters_id=aid)
+    assert nxt_rb2["adapters_seq"] == 6
+    assert nxt_rb2["adapter_hints"] == [
+        {
+            "path": "/adapters/m1/sampler_weights/.v1.c1",
+            "lora_name": "m1@@inflight",
+            "weight_version": "1",
+            "withdrawn": False,
+        }
+    ]
 
     # Restarted Control restores adapters_active + inflight_adapters + snapshots and forces a full sync (hints=None).
     restarted = ControlService(_clocks(lease=2.0), state=dict(saved))
-    r_after = restarted.next("e1", -1, -1, sid, adapters_seq=4, adapters_id=aid)
+    r_after = restarted.next("e1", -1, -1, sid, adapters_seq=6, adapters_id=aid)
     assert r_after["adapters_active"] is True
     assert r_after["adapters_id"] != aid
     assert r_after["adapter_hints"] is None
@@ -605,6 +628,11 @@ def test_concurrent_multi_trainer_publish_adapters_isolates_coalesced_errors():
     assert "missing dir" in str(outcomes["snap_bad"])
     assert "rank too large" not in str(outcomes["snap_bad"])
 
+    # Rollbacks for bad_a and snap_bad emitted compensating withdrawal hints (seq 4 & 5); drain them first.
+    nxt_rb = service.next("e1", -1, -1, sid, adapters_seq=3, adapters_id=aid)
+    assert nxt_rb["adapters_seq"] == 5
+    assert service.adapters_synced("e1", 5, aid, sid) == {}
+
     # Deduplication keeps ONLY the latest hint per lora_name when multiple updates coalesce.
     outcomes.clear()
     tc = threading.Thread(
@@ -626,14 +654,14 @@ def test_concurrent_multi_trainer_publish_adapters_isolates_coalesced_errors():
         },
     )
     tc.start()
-    while service.adapters_seq < 4:
+    while service.adapters_seq < 6:
         time.sleep(0.005)
     td.start()
-    while service.adapters_seq < 5:
+    while service.adapters_seq < 7:
         time.sleep(0.005)
 
-    nxt2 = service.next("e1", -1, -1, sid, adapters_seq=3, adapters_id=aid)
-    assert nxt2["adapters_seq"] == 5
+    nxt2 = service.next("e1", -1, -1, sid, adapters_seq=5, adapters_id=aid)
+    assert nxt2["adapters_seq"] == 7
     assert nxt2["adapter_hints"] == [
         {
             "path": "/adapters/r1/m_dup/sampler_weights/.v2.c2",
@@ -642,7 +670,7 @@ def test_concurrent_multi_trainer_publish_adapters_isolates_coalesced_errors():
             "withdrawn": False,
         }
     ]
-    service.adapters_synced("e1", 5, aid, sid)
+    service.adapters_synced("e1", 7, aid, sid)
     tc.join(timeout=2)
     td.join(timeout=2)
     assert isinstance(outcomes["c"], dict) and isinstance(outcomes["d"], dict)
@@ -768,4 +796,108 @@ def test_status_exposes_engines_list_and_adapters_active():
             "version": -1,
             "adapters_seq": 0,
         },
+    ]
+
+
+def test_restart_same_version_retires_different_publication_but_keeps_same():
+    service = ControlService(_clocks(lease=2.0))
+    pub_a = {"manifest": "sA/weight_v000001/manifest.json"}
+    sid_a = service.start(0, pub_a)["start_id"]
+    assert service.open("e1", 0, sid_a)["open"] is True
+
+    # Restarting at the same version 0 with a different publication must retire e1.
+    pub_b = {"manifest": "sB/weight_v000001/manifest.json"}
+    service.start(0, pub_b)
+    assert "exit" in service.next("e1", 0, 0, sid_a)
+    assert "exit" in service.open("e-late-old", 0, sid_a)
+
+    # Restarting at version 0 with no publication (same HF base) keeps engines open.
+    service2 = ControlService(_clocks(lease=2.0))
+    sid_0 = service2.start(0, None)["start_id"]
+    assert service2.open("e2", 0, sid_0)["open"] is True
+    service2.start(0, None)
+    assert "exit" not in service2.next("e2", 0, 0, sid_0)
+
+
+def test_publish_persistence_failure_does_not_advance_in_memory_head():
+    persisted: dict = {}
+    fail_once = {"fail": True}
+
+    def on_state(snapshot: dict) -> None:
+        if snapshot["head"] == 1 and fail_once["fail"]:
+            fail_once["fail"] = False
+            raise RuntimeError("transient Dict write error")
+        persisted.clear()
+        persisted.update(snapshot)
+
+    service = ControlService(_clocks(lease=0.02), on_state=on_state)
+    service.started = time.monotonic() - 1.0
+    sid = service.start(0, {"m": 0})["start_id"]
+    with pytest.raises(RuntimeError, match="transient Dict write error"):
+        service.publish(1, 0, 0, sid, {"m": 1})
+    assert service.head == 0 and persisted["head"] == 0
+
+    # Retrying publish(1) must now persist head=1 cleanly.
+    reply = service.publish(1, 0, 0, sid, {"m": 1})
+    assert reply["version"] == 1 and service.head == 1 and persisted["head"] == 1
+
+
+def test_partial_adapter_rejection_emits_compensating_rollback_to_healthy_engine():
+    service = ControlService(_clocks(lease=2.0, patience=2.0))
+    service.started = time.monotonic() - 3.0
+    sid = service.start(-1, {"kind": "adapters"})["start_id"]
+    aid = service.open("eA", -1, None)["adapters_id"]
+    assert service.open("eA", -1, sid, adapters_seq=0, adapters_id=aid)["open"] is True
+    assert service.open("eB", -1, sid, adapters_seq=0, adapters_id=aid)["open"] is True
+
+    # Publish v1 cleanly to both engines.
+    t1 = threading.Thread(
+        target=lambda: service.publish_adapter(
+            path="/adapters/m1/sampler_weights/.v1",
+            lora_name="m1@@inflight",
+            weight_version="1",
+            start_version=-1,
+            start_id=sid,
+        )
+    )
+    t1.start()
+    while service.adapters_seq < 1:
+        time.sleep(0.005)
+    service.adapters_synced("eA", 1, aid, sid)
+    service.adapters_synced("eB", 1, aid, sid)
+    t1.join(timeout=2)
+
+    # Publish v2: eA succeeds, eB rejects -> Control rolls back and emits compensating hint restoring v1.
+    err: dict = {}
+
+    def pub_v2():
+        try:
+            service.publish_adapter(
+                path="/adapters/m1/sampler_weights/.v2",
+                lora_name="m1@@inflight",
+                weight_version="2",
+                start_version=-1,
+                start_id=sid,
+            )
+        except Failed as exc:
+            err["exc"] = exc
+
+    t2 = threading.Thread(target=pub_v2)
+    t2.start()
+    while service.adapters_seq < 2:
+        time.sleep(0.005)
+    service.adapters_synced("eA", 2, aid, sid)
+    service.adapters_synced("eB", 2, aid, sid, errors={"m1@@inflight": "bad shard"})
+    t2.join(timeout=2)
+    assert isinstance(err.get("exc"), Failed)
+
+    nxt_a = service.next("eA", -1, -1, sid, adapters_seq=2, adapters_id=aid)
+    assert nxt_a["adapters_seq"] == 3
+    assert nxt_a["adapter_hints"] == [
+        {
+            "path": "/adapters/m1/sampler_weights/.v1",
+            "lora_name": "m1@@inflight",
+            "weight_version": "1",
+            "withdrawn": False,
+        }
     ]

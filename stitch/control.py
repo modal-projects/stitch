@@ -346,15 +346,27 @@ class ControlService:
                     f"at version {self.start_version}; cannot switch to adapters"
                 )
 
+            prev_pub = self.publication
+            new_start_id = secrets.token_hex(8)
+            new_adapters_active = self.adapters_active or incoming_kind == "adapters"
+            self._persist(
+                self._state_snapshot(
+                    start_version=version,
+                    start_id=new_start_id,
+                    head=version,
+                    publication=publication,
+                    adapters_active=new_adapters_active,
+                )
+            )
             self.trainer_heard = time.monotonic()
-            self.start_version, self.start_id = version, secrets.token_hex(8)
+            self.start_version, self.start_id = version, new_start_id
             self.publication = publication
-            if incoming_kind == "adapters":
-                self.adapters_active = True
+            self.adapters_active = new_adapters_active
             self._set_head(version)
-            self._persist()
             for engine_id, engine in self.engines.items():
-                if engine.version > version:
+                if engine.version > version or (
+                    engine.version == version and prev_pub != publication
+                ):
                     self.ending[engine_id] = f"the run resumed at {version}"
                     engine.open = False
             self.condition.notify_all()
@@ -377,9 +389,11 @@ class ControlService:
                     raise Refused(
                         f"version {version} (base {base_version}) does not follow the run's {self.head}"
                     )
+                self._persist(
+                    self._state_snapshot(head=version, publication=publication)
+                )
                 self.publication = publication
                 self._set_head(version)
-                self._persist()
         return self._barrier(version, start_id)
 
     def publish_adapter(
@@ -420,50 +434,45 @@ class ControlService:
         with self.condition:
             self.trainer_heard = time.monotonic()
             self._check_trainer(start_version, start_id, start_version)
-            changed = False
             if not self.adapters_active:
                 if self.publication is not None and not (
                     isinstance(self.publication, dict)
                     and self.publication.get("kind") == "adapters"
                 ):
                     raise Refused("pool is not started for adapters")
-                self.adapters_active = True
-                changed = True
-            self.adapters_seq += 1
-            seq = self.adapters_seq
-            self._adapter_hints.append((seq, hint))
-            if len(self._adapter_hints) > _MAX_ADAPTER_HINTS:
-                self._adapter_hints = self._adapter_hints[-_MAX_ADAPTER_HINTS:]
-                oldest = self._adapter_hints[0][0]
-                for stale_seq in [s for s in self._adapter_errors if s < oldest]:
-                    del self._adapter_errors[stale_seq]
+            next_inflight = {k: dict(v) for k, v in self.inflight_adapters.items()}
+            next_snapshots = set(self.snapshots)
             if lora_name is not None:
                 if withdrawn:
-                    prev_inflight = self.inflight_adapters.pop(lora_name, None)
+                    prev_inflight = next_inflight.pop(lora_name, None)
                 else:
-                    prev_inflight = self.inflight_adapters.get(lora_name)
-                    self.inflight_adapters[lora_name] = {
+                    prev_inflight = next_inflight.get(lora_name)
+                    next_inflight[lora_name] = {
                         "path": path,
                         "weight_version": weight_version,
                     }
-                self._inflight_seq[lora_name] = seq
-                changed = True
             elif path is not None:
-                prev_snapshot_present = path in self.snapshots
+                prev_snapshot_present = path in next_snapshots
                 if withdrawn:
-                    self.snapshots.discard(path)
+                    next_snapshots.discard(path)
                 else:
-                    self.snapshots.add(path)
+                    next_snapshots.add(path)
+            self._persist(
+                self._state_snapshot(
+                    adapters_active=True,
+                    inflight_adapters=next_inflight,
+                    snapshots=sorted(next_snapshots),
+                )
+            )
+            self.adapters_active = True
+            self.inflight_adapters = next_inflight
+            self.snapshots = next_snapshots
+            seq = self._append_adapter_hint(hint)
+            if lora_name is not None:
+                self._inflight_seq[lora_name] = seq
+            elif path is not None:
                 self._snapshot_seq[path] = seq
-                changed = True
-            if changed:
-                self._persist()
-            now = time.monotonic()
-            for engine in self.engines.values():
-                if (
-                    engine.adapters_id != self.adapters_id or engine.adapters_seq < seq
-                ) and engine.adapters_behind_since is None:
-                    engine.adapters_behind_since = now
+            self._mark_adapters_behind(seq)
             self.condition.notify_all()
         return self._adapters_barrier(
             seq,
@@ -515,21 +524,43 @@ class ControlService:
         if changed:
             self._persist()
 
-    def _persist(self) -> None:
+    def _state_snapshot(self, **overrides) -> dict:
+        state = {
+            "start_version": self.start_version,
+            "start_id": self.start_id,
+            "head": self.head,
+            "publication": self.publication,
+            "adapters_active": self.adapters_active,
+            "inflight_adapters": {
+                k: dict(v) for k, v in self.inflight_adapters.items()
+            },
+            "snapshots": sorted(self.snapshots),
+        }
+        state.update(overrides)
+        return state
+
+    def _persist(self, snapshot: dict | None = None) -> None:
         if self._on_state is not None:
-            self._on_state(
-                {
-                    "start_version": self.start_version,
-                    "start_id": self.start_id,
-                    "head": self.head,
-                    "publication": self.publication,
-                    "adapters_active": self.adapters_active,
-                    "inflight_adapters": {
-                        k: dict(v) for k, v in self.inflight_adapters.items()
-                    },
-                    "snapshots": sorted(self.snapshots),
-                }
-            )
+            self._on_state(self._state_snapshot() if snapshot is None else snapshot)
+
+    def _append_adapter_hint(self, hint: dict) -> int:
+        self.adapters_seq += 1
+        seq = self.adapters_seq
+        self._adapter_hints.append((seq, hint))
+        if len(self._adapter_hints) > _MAX_ADAPTER_HINTS:
+            self._adapter_hints = self._adapter_hints[-_MAX_ADAPTER_HINTS:]
+            oldest = self._adapter_hints[0][0]
+            for stale_seq in [s for s in self._adapter_errors if s < oldest]:
+                del self._adapter_errors[stale_seq]
+        return seq
+
+    def _mark_adapters_behind(self, seq: int) -> None:
+        now = time.monotonic()
+        for engine in self.engines.values():
+            if (
+                engine.adapters_id != self.adapters_id or engine.adapters_seq < seq
+            ) and engine.adapters_behind_since is None:
+                engine.adapters_behind_since = now
 
     def _adapters_behind(self, adapters_seq: int, adapters_id: str | None) -> bool:
         if not self.adapters_active:
@@ -637,6 +668,7 @@ class ControlService:
                 self.condition.wait(0.2)
             errors = self._adapter_errors.pop(seq, None)
             if errors:
+                rollback_hint: dict | None = None
                 if (
                     lora_name is not None
                     and not withdrawn
@@ -644,9 +676,25 @@ class ControlService:
                 ):
                     if prev_inflight is None:
                         self.inflight_adapters.pop(lora_name, None)
+                        rollback_hint = {
+                            "path": None,
+                            "lora_name": lora_name,
+                            "weight_version": None,
+                            "withdrawn": True,
+                        }
                     else:
                         self.inflight_adapters[lora_name] = prev_inflight
+                        rollback_hint = {
+                            "path": prev_inflight["path"],
+                            "lora_name": lora_name,
+                            "weight_version": prev_inflight["weight_version"],
+                            "withdrawn": False,
+                        }
                     self._persist()
+                    rb_seq = self._append_adapter_hint(rollback_hint)
+                    self._inflight_seq[lora_name] = rb_seq
+                    self._mark_adapters_behind(rb_seq)
+                    self.condition.notify_all()
                 elif (
                     lora_name is None
                     and path is not None
@@ -655,7 +703,18 @@ class ControlService:
                 ):
                     if not prev_snapshot_present:
                         self.snapshots.discard(path)
+                        rollback_hint = {
+                            "path": path,
+                            "lora_name": None,
+                            "weight_version": None,
+                            "withdrawn": True,
+                        }
                     self._persist()
+                    if rollback_hint is not None:
+                        rb_seq = self._append_adapter_hint(rollback_hint)
+                        self._snapshot_seq[path] = rb_seq
+                        self._mark_adapters_behind(rb_seq)
+                        self.condition.notify_all()
                 label = lora_name or path
                 detail = "; ".join(f"{eid}: {msg}" for eid, msg in errors.items())
                 raise Failed(f"adapter {label} rejected: {detail}")
@@ -728,8 +787,15 @@ class ControlService:
             return self.ending.pop(engine_id)
         if (
             self.start_version is not None
-            and version > self.start_version
             and start_id != self.start_id
+            and (
+                version > self.start_version
+                or (
+                    version == self.start_version
+                    and version >= 0
+                    and self.publication is not None
+                )
+            )
         ):
             return f"at {version} from before the run's start at {self.start_version}"
         return None
