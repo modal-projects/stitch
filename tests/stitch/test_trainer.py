@@ -249,7 +249,7 @@ def test_stage_adapter_dir_immutable_prunes_and_syncs_with_adapter_stage(
     assert updates == [
         (
             "tenant_a@@inflight",
-            str((vol_root / rel1).resolve()),
+            str(local_root / rel1),
             "1",
         )
     ]
@@ -298,7 +298,7 @@ def test_stage_adapter_dir_immutable_prunes_and_syncs_with_adapter_stage(
         )
         == {}
     )
-    assert updates[-1] == ("tenant_a@@inflight", str((vol_root / rel3).resolve()), "3")
+    assert updates[-1] == ("tenant_a@@inflight", str(local_root / rel3), "3")
 
     # Snapshot staging with the exact same stage_adapter_dir output requires zero SGLang RPC.
     rel_snap = stage_adapter_dir(

@@ -1,10 +1,12 @@
 """Stitch's engine container lifecycle: keeps one engine at the version and adapters the control service names."""
 
 import contextlib
+import json
 import logging
 import os
 import shutil
 import stat
+import struct
 import threading
 import time
 import urllib.error
@@ -165,12 +167,36 @@ class Engine(Protocol):
     def stop(self) -> None: ...
 
 
-class AdapterStage:
-    """Applies inflight LoRA updates directly from the Volume mount and stages active snapshots locally.
+_BPXZ_MAGICS = (b"BPXZ0001", b"BPXZ0002")
 
-    Inflight updates run synchronously inside ``sync()`` after ``volume.reload()`` and SGLang closes every
-    Volume FD before returning, so inflight adapters need zero local-disk copy. Snapshots are read lazily
-    during ``/generate`` and are staged to ``local_root`` so ``volume.reload()`` never sees open Volume FDs.
+
+def _bpxz_base_rels(directory: Path) -> set[str]:
+    """Reads `base_rel` paths from any BPXZ delta shard headers in `directory`."""
+    rels: set[str] = set()
+    for path in directory.iterdir():
+        if not path.name.endswith(".bpxz") or not path.is_file():
+            continue
+        with open(path, "rb") as f:
+            head = f.read(12)
+            if len(head) < 12 or head[:8] not in _BPXZ_MAGICS:
+                continue
+            (meta_len,) = struct.unpack("<I", head[8:12])
+            if meta_len == 0 or meta_len > (1 << 20):
+                continue
+            meta = json.loads(f.read(meta_len).decode("utf-8"))
+        base_rel = meta.get("base_rel")
+        if isinstance(base_rel, str) and base_rel:
+            rels.add(base_rel)
+    return rels
+
+
+class AdapterStage:
+    """Stages active inflight and snapshot LoRA adapters from the Volume mount to local disk.
+
+    Both snapshots and non-resident/evicted inflight adapters are read lazily by SGLang during
+    ``/generate``. Staging every active adapter (plus any BPXZ delta ancestor dirs) to ``local_root``
+    inside ``sync()`` ensures SGLang never holds Volume FDs across ``volume.reload()`` and avoids
+    redundant FUSE reads across TP ranks and lazy reloads.
     """
 
     def __init__(
@@ -182,10 +208,11 @@ class AdapterStage:
         self.local_root = Path(local_root)
         self.volume_root = Path(volume_root)
         self.reload = reload
-        # Inflight: lora_names currently loaded on this engine.
+        # Inflight: lora_names currently loaded on this engine and their staged local dir chains.
         self._loaded_inflight: set[str] = set()
-        # Snapshot: normalized rel path -> currently staged local physical directory path.
-        self._snapshot_dirs: dict[str, Path] = {}
+        self._inflight_dirs: dict[str, set[Path]] = {}
+        # Snapshot: normalized rel path -> staged local dir chain (leaf dir + any BPXZ ancestors).
+        self._snapshot_dirs: dict[str, set[Path]] = {}
         self._lock = threading.Lock()
 
     def _rel_path(self, raw: str) -> str:
@@ -382,55 +409,97 @@ class AdapterStage:
             )
         return items
 
+    def _stage_dir_with_bases(self, src_dir: Path, local_dir: Path) -> set[Path]:
+        """Stages `src_dir` and any BPXZ ancestor directories into `local_root`."""
+        vol_resolved = self.volume_root.resolve()
+        staged: set[Path] = set()
+        pending: list[tuple[Path, Path]] = [(src_dir, local_dir)]
+        while pending:
+            cur_src, cur_local = pending.pop()
+            if cur_local in staged:
+                continue
+            self._copy_dir_once(cur_src, cur_local)
+            staged.add(cur_local)
+            for base_rel in _bpxz_base_rels(cur_local):
+                base_src = (cur_src / base_rel).parent.resolve()
+                if not base_src.is_relative_to(vol_resolved):
+                    raise ValueError(
+                        f"BPXZ base_rel escapes volume root: {cur_src} -> {base_rel!r}"
+                    )
+                base_local = self.local_root / base_src.relative_to(vol_resolved)
+                if base_local not in staged:
+                    pending.append((base_src, base_local))
+        return staged
+
+    def _prune_unused_dirs(self, candidates: set[Path]) -> None:
+        if not candidates:
+            return
+        with self._lock:
+            in_use: set[Path] = set()
+            for dirs in self._inflight_dirs.values():
+                in_use.update(dirs)
+            for dirs in self._snapshot_dirs.values():
+                in_use.update(dirs)
+        for dst in candidates:
+            if dst in in_use:
+                continue
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink(missing_ok=True)
+            elif dst.is_dir():
+                shutil.rmtree(dst, ignore_errors=True)
+
     def _sync_inflight(self, hint: dict, engine: Engine) -> None:
         lora_name = hint["lora_name"]
         if hint.get("withdrawn"):
             with self._lock:
                 was_loaded = lora_name in self._loaded_inflight
                 self._loaded_inflight.discard(lora_name)
+                prev_dirs = self._inflight_dirs.pop(lora_name, set())
             if was_loaded:
                 engine.unload_lora(lora_name)
+            self._prune_unused_dirs(prev_dirs)
             return
 
         rel = self._rel_path(hint["path"])
         weight_version = str(hint["weight_version"])
-        src_dir, _ = self._resolve_physical_dir(self.volume_root / rel)
-        engine.update_lora(lora_name, str(src_dir), weight_version)
+        src_dir, local_dir = self._resolve_physical_dir(self.volume_root / rel)
+        chain_dirs = self._stage_dir_with_bases(src_dir, local_dir)
+        try:
+            engine.update_lora(lora_name, str(local_dir), weight_version)
+        except BaseException:
+            self._prune_unused_dirs(chain_dirs)
+            raise
         with self._lock:
             self._loaded_inflight.add(lora_name)
+            prev_dirs = self._inflight_dirs.get(lora_name, set())
+            self._inflight_dirs[lora_name] = chain_dirs
+        self._prune_unused_dirs(prev_dirs - chain_dirs)
 
     def _sync_snapshot(self, hint: dict) -> None:
         rel = self._rel_path(hint["path"])
         src = self.volume_root / rel
         if hint.get("withdrawn"):
-            candidates: list[Path] = [self.local_root / rel]
+            candidates: set[Path] = {self.local_root / rel}
             if src.exists() or src.is_symlink():
                 with contextlib.suppress(OSError, ValueError):
                     _, phys_dir = self._resolve_physical_dir(src)
-                    if phys_dir not in candidates:
-                        candidates.append(phys_dir)
+                    candidates.add(phys_dir)
             with self._lock:
-                prev_dir = self._snapshot_dirs.pop(rel, None)
-                if prev_dir is not None and prev_dir not in candidates:
-                    candidates.append(prev_dir)
+                prev_dirs = self._snapshot_dirs.pop(rel, set())
+                candidates.update(prev_dirs)
                 for alias in [
-                    k for k, v in self._snapshot_dirs.items() if v in candidates
+                    k for k, v in self._snapshot_dirs.items() if v & candidates
                 ]:
-                    del self._snapshot_dirs[alias]
-                in_use = set(self._snapshot_dirs.values())
-            for dst in candidates:
-                if dst in in_use:
-                    continue
-                if dst.is_symlink() or dst.is_file():
-                    dst.unlink(missing_ok=True)
-                elif dst.is_dir():
-                    shutil.rmtree(dst, ignore_errors=True)
+                    candidates.update(self._snapshot_dirs.pop(alias))
+            self._prune_unused_dirs(candidates)
             return
 
         src_dir, local_dir = self._resolve_physical_dir(src)
-        self._copy_dir_once(src_dir, local_dir)
+        chain_dirs = self._stage_dir_with_bases(src_dir, local_dir)
         with self._lock:
-            self._snapshot_dirs[rel] = local_dir
+            prev_dirs = self._snapshot_dirs.get(rel, set())
+            self._snapshot_dirs[rel] = chain_dirs
+        self._prune_unused_dirs(prev_dirs - chain_dirs)
 
     @staticmethod
     def _copy_dir_once(src: Path, dst: Path) -> None:
