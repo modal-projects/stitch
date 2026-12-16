@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from stitch.control import Clocks, ControlService
 from stitch.engine import AdapterStage, EngineContainer, _copy_tree_parallel
 from stitch.sglang import SGLangError
 
@@ -796,3 +797,53 @@ def test_adapter_stage_inflight_bpxz_stages_chain_and_prunes_on_keyframe(
     assert not (local_root / "m1/sampler_weights/.v1.c1").exists()
     assert not (local_root / "m1/sampler_weights/.v2.c2").exists()
     assert not (local_root / "m1/sampler_weights/.v3.c3").exists()
+
+
+def test_open_does_not_commit_adapters_cursor_on_staging_error_and_retries(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr("stitch.engine.time.sleep", lambda _: None)
+    service = ControlService(Clocks(patience=2.0, lease=2.0))
+    service.start(-1, {"kind": "adapters"})
+    service.inflight_adapters["m1@@inflight"] = {
+        "path": "m1/sampler_weights/.v1.c1",
+        "weight_version": "1",
+    }
+    service.adapters_seq = 1
+
+    vol_root = tmp_path / "vol"
+    local_root = tmp_path / "local"
+    vol_root.mkdir()
+    reloads = 0
+
+    def reload_vol():
+        nonlocal reloads
+        reloads += 1
+        # Simulate missing Volume file on first open attempt, appearing on the second reload.
+        if reloads >= 2:
+            _write_physical_adapter(vol_root, "m1", ".v1.c1")
+
+    class _ServiceControl:
+        def open(self, version, start_id, adapters_seq=0, adapters_id=None, gpu=None):
+            return service.open(
+                "late-joiner",
+                version,
+                start_id,
+                adapters_seq=adapters_seq,
+                adapters_id=adapters_id,
+                gpu=gpu,
+            )
+
+    engine = _FakeEngine()
+    stage = AdapterStage(local_root, vol_root, reload=reload_vol)
+    container = EngineContainer(
+        engine, _ServiceControl(), tmp_path / "versions", lambda: None, adapter_stage=stage
+    )
+
+    container.open()
+    assert reloads >= 2
+    assert container.adapters_id == service.adapters_id
+    assert container.adapters_seq == 1
+    assert engine.lora_updates == [
+        ("m1@@inflight", str(local_root / "m1/sampler_weights/.v1.c1"), "1")
+    ]

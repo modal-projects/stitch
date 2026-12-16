@@ -672,6 +672,7 @@ class EngineContainer:
 
     def open(self) -> None:
         """Catches up to the head and adapters until the control service opens this engine for traffic."""
+        adapter_failures = 0
         while True:
             reply = _raise_on_exit(
                 self.control.open(
@@ -687,7 +688,27 @@ class EngineContainer:
             if self.head > self.engine.version:
                 self._catch_up()
             if self._needs_adapter_sync():
-                self._sync_adapters()
+                seq, aid, errors = self._sync_adapters(commit=False)
+                if errors:
+                    adapter_failures += 1
+                    logger.warning(
+                        "adapter sync during open failed (%d/5): %s",
+                        adapter_failures,
+                        errors,
+                    )
+                    if adapter_failures >= 5:
+                        raise RuntimeError(
+                            f"failed to sync adapters during open: {errors}"
+                        )
+                    with self.newer:
+                        self.target_adapters_id = None
+                        self.target_adapters_seq = 0
+                    time.sleep(1.0)
+                else:
+                    adapter_failures = 0
+                    with self.newer:
+                        self.adapters_id = aid
+                        self.adapters_seq = seq
 
     def listen(self) -> None:
         """Keeps one heartbeat call open to the control service, also while applying; wakes `follow`."""
