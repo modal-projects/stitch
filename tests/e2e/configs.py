@@ -453,6 +453,15 @@ CONFIGS["glm5.3-flash-cut-bf16-lora"] = replace(
     env={},
     served_lora=True,
 )
+CONFIGS["glm5.3-flash-cut-bf16-lora-pp2"] = replace(
+    CONFIGS["glm5.3-flash-cut-bf16-lora"],
+    train_args=CONFIGS["glm5.3-flash-cut-bf16-lora"]
+    .train_args.replace(
+        "--pipeline-model-parallel-size 1 ",
+        "--pipeline-model-parallel-size 2 --decoder-first-pipeline-num-layers 3 ",
+    )
+    .replace("--expert-model-parallel-size 4 ", "--expert-model-parallel-size 2 "),
+)
 CONFIGS["dsv4.1-cut-bf16-lora"] = replace(
     CONFIGS["dsv4.1-cut-nvfp4"],
     rollout_checkpoint="deepseek-v4-1-flash-cut7-bf16",

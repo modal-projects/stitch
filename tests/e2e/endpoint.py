@@ -69,8 +69,10 @@ SETUPS: dict[str, Setup] = {
     },
     "qwen3.6-35b-a3b-bf16-node-lora-dp8": Setup(engines=1, join_at=3),
     "glm5.3-flash-cut-bf16-lora": Setup(engines=2, join_at=4),
+    "glm5.3-flash-cut-bf16-lora-pp2": Setup(engines=2, join_at=4),
     "dsv4.1-cut-bf16-lora": Setup(engines=2, join_at=4),
     "dsv4.1-cut-bf16-lora-dp4": Setup(engines=2, join_at=4),
+    "kimi-k3-cut-nvfp4-lora": Setup(engines=2, join_at=4),
     # Resumes from a LoRA adapter checkpoint (no --override-opt-param-scheduler needed).
     "lora-resume": Setup(engines=2, join_at=4, resume_at=2),
     **{

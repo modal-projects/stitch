@@ -598,9 +598,8 @@ def _run_scale_sweep(
 def _run_standalone_tinker_gateway_check(
     engine_url: str, version_dirs: list[Path]
 ) -> dict:
-    """Exercises real Miles InPlaceAdapters + MilesBackend directly against SGLang (zero Stitch)."""
+    """Exercises real Miles MilesBackend (inflight publish/sample/withdraw) directly against SGLang."""
     import subprocess
-    from types import SimpleNamespace
 
     if "/root/miles" not in sys.path:
         sys.path.insert(0, "/root/miles")
@@ -613,7 +612,6 @@ def _run_standalone_tinker_gateway_check(
         )
 
     from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
-    from miles.tinker.in_place_adapters import InPlaceAdapters
     from miles.tinker.runtime import MilesBackend
 
     async def _run() -> dict:
@@ -622,63 +620,64 @@ def _run_standalone_tinker_gateway_check(
             client = SGLangApiClient(server_url=engine_url)
 
             class _LocalController:
-                def __init__(self):
-                    self.failed = []
+                async def get_engine_keys(self, model_name: str):
+                    return ["local-0"]
 
-                async def start_update_weights(self):
-                    return SimpleNamespace(
-                        rollout_engines=[client],
-                        engine_cell_ids=["local-0"],
-                        snapshot_cell_id_to_hashes={"local-0": "h0"},
-                    )
+                async def update_lora_adapter(
+                    self,
+                    model_name: str,
+                    lora_name: str,
+                    lora_path: str,
+                    weight_version: str = "0",
+                ) -> dict[str, str | None]:
+                    try:
+                        await client.update_lora_adapter(
+                            lora_name=lora_name,
+                            lora_path=lora_path,
+                            weight_version=weight_version,
+                            pause_mode="in_place",
+                        )
+                        return {"local-0": None}
+                    except Exception as exc:
+                        return {"local-0": str(exc)}
 
-                async def serving_engines(self):
-                    return [client], ["local-0"], {"local-0": "h0"}
-
-                async def end_update_weights(self, hashes, failed):
-                    self.failed.append(list(failed))
-
-                async def abort_update_weights(self):
-                    pass
-
-                async def resume_health_monitoring(self):
-                    pass
+                async def unload_lora_adapter(
+                    self, model_name: str, lora_name: str
+                ) -> None:
+                    await client.unload_lora_adapter(lora_name=lora_name)
 
             controller = _LocalController()
-            adapters = InPlaceAdapters(controller, root_str)
-            await adapters.start()
+            backend = MilesBackend(
+                trainer=None,
+                router_url=engine_url,
+                lora_layout=None,
+                inference_controller=controller,
+                model_name="default",
+            )
 
-            def _commit_link(
-                model_id: str, commit: str, version: int, src: Path
-            ) -> str:
-                sw = root / model_id / "sampler_weights"
-                d = sw / f".latest.{commit}"
+            def _stage_dir(model_id: str, tag: str, src: Path) -> str:
+                d = root / model_id / "sampler_weights" / f".{tag}"
                 d.mkdir(parents=True, exist_ok=True)
                 for f in src.iterdir():
                     dst = d / f.name
                     if not dst.exists():
                         os.symlink(f, dst)
-                (d / "version.json").write_text(json.dumps({"version": version}))
-                tmp = sw / f".staging-{commit}"
-                if tmp.is_symlink():
-                    tmp.unlink()
-                tmp.symlink_to(d.name)
-                os.replace(tmp, sw / "latest")
-                return str(sw / "latest")
+                return str(d)
 
-            # 1. Concurrent updates for 4 tenants via InPlaceAdapters
-            links = [
-                _commit_link(f"gw_m{i}", "c1", 1, version_dirs[0]) for i in range(4)
-            ]
+            # 1. Concurrent updates for 4 tenants via MilesBackend.publish_adapter
+            names = [f"gw_m{i}@@inflight" for i in range(4)]
+            dirs = [_stage_dir(f"gw_m{i}", "v1", version_dirs[0]) for i in range(4)]
             t0 = time.monotonic()
-            res = await asyncio.gather(*(adapters.update(link) for link in links))
-            assert all(r is None for r in res), f"unexpected update error: {res}"
+            res = await asyncio.gather(
+                *(
+                    backend.publish_adapter(name, path, weight_version="1")
+                    for name, path in zip(names, dirs, strict=True)
+                )
+            )
+            assert all("error" not in r for r in res), f"unexpected update error: {res}"
             concurrent_4_s = time.monotonic() - t0
 
             # 2. Sample with MilesBackend (batched n=4 + per-token weight_version)
-            backend = MilesBackend(
-                trainer=None, router_url=engine_url, lora_layout=None, in_place=adapters
-            )
             payload = {
                 "prompt_tokens": [101, 102, 103, 104, 105, 106, 107, 108],
                 "num_samples": 4,
@@ -694,49 +693,37 @@ def _run_standalone_tinker_gateway_check(
                 },
             }
             t_batched = time.monotonic()
-            out_v1 = await backend.sample(
-                payload, lora_name="gw_m0/sampler_weights/latest"
-            )
+            out_v1 = await backend.sample(payload, lora_name=names[0])
             batched_s = time.monotonic() - t_batched
             assert len(out_v1["sequences"]) == 4
             assert all(s.get("weight_version") == "1" for s in out_v1["sequences"])
             assert all(s.get("weight_versions") for s in out_v1["sequences"])
 
             # 3. Update gw_m0 to v2 while gw_m1 stays at v1
-            link0_v2 = _commit_link("gw_m0", "c2", 2, version_dirs[1])
-            assert await adapters.update(link0_v2) is None
-            out_m0 = await backend.sample(
-                payload, lora_name="gw_m0/sampler_weights/latest"
-            )
-            out_m1 = await backend.sample(
-                payload, lora_name="gw_m1/sampler_weights/latest"
-            )
+            dir0_v2 = _stage_dir("gw_m0", "v2", version_dirs[1])
+            pub2 = await backend.publish_adapter(names[0], dir0_v2, weight_version="2")
+            assert "error" not in pub2, pub2
+            out_m0 = await backend.sample(payload, lora_name=names[0])
+            out_m1 = await backend.sample(payload, lora_name=names[1])
             assert all(s.get("weight_version") == "2" for s in out_m0["sequences"])
             assert all(s.get("weight_version") == "1" for s in out_m1["sequences"])
 
-            # 4. Bad adapter fault isolation: rank=128 > max_lora_rank=32 must fail ONLY bad tenant, not mark cell failed!
-            bad_dir = root / "gw_bad" / "sampler_weights" / ".latest.c1"
+            # 4. Bad adapter fault isolation: rank=128 > max_lora_rank=32 must fail ONLY bad tenant.
+            bad_dir = root / "gw_bad" / "sampler_weights" / ".v1"
             bad_dir.mkdir(parents=True)
             (bad_dir / "adapter_config.json").write_text(
                 json.dumps({"r": 128, "lora_alpha": 256, "target_modules": ["q_proj"]})
             )
-            (bad_dir / "version.json").write_text(json.dumps({"version": 1}))
-            bad_link = root / "gw_bad" / "sampler_weights" / "latest"
-            bad_link.symlink_to(bad_dir.name)
-            bad_err = await adapters.update(str(bad_link))
-            assert bad_err is not None, "expected rank-128 adapter to be rejected"
-            assert controller.failed == [[]], (
-                f"bad adapter must not fail engine cell: {controller.failed}"
+            bad_res = await backend.publish_adapter(
+                "gw_bad@@inflight", str(bad_dir), weight_version="1"
             )
-            # Healthy tenant still samples cleanly after bad adapter rejection.
-            out_healthy = await backend.sample(
-                payload, lora_name="gw_m0/sampler_weights/latest"
-            )
+            assert "error" in bad_res, "expected rank-128 adapter to be rejected"
+            out_healthy = await backend.sample(payload, lora_name=names[0])
             assert len(out_healthy["sequences"]) == 4
 
-            # 5. Unload all 4 tenants cleanly
-            for link in links:
-                assert await adapters.remove(link) is None
+            # 5. Withdraw all 4 tenants cleanly
+            for name in names:
+                await backend.withdraw_adapter(lora_name=name)
 
             return {
                 "passed": True,
@@ -745,7 +732,6 @@ def _run_standalone_tinker_gateway_check(
                 "v1_weight_versions_present": True,
                 "v2_vs_v1_isolated": True,
                 "bad_adapter_isolated": True,
-                "engine_cell_marked_failed": any(controller.failed),
             }
 
     return asyncio.run(_run())
@@ -822,7 +808,7 @@ def _bench(model: str, rank: int, shards: int) -> dict:
             str(checkpoint), cfg, gpus, harness.ENGINE_PORT, engine_log
         )
         try:
-            engine.wait()
+            engine.wait(timeout=5400)
             engine.warm_up()
             result["engine_boot_s"] = round(time.monotonic() - t_boot, 3)
             base_v0 = engine.state()

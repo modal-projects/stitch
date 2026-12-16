@@ -210,6 +210,57 @@ def _write_physical_adapter(
     return target_dir
 
 
+def _write_bpxz_delta_adapter(
+    adapters_root: Path,
+    model_id: str,
+    dir_name: str,
+    prev_dir: Path,
+    prev_plain_dir: Path,
+    curr_plain_dir: Path,
+) -> Path:
+    """Writes a real BPXZ0002 multi-shard delta adapter referencing `prev_dir`."""
+    import struct
+
+    import numpy as np
+
+    for p in (harness.MILES,):
+        if os.path.isdir(p) and p not in sys.path:
+            sys.path.insert(0, p)
+    from miles.utils.lora.bpxz import encode_bpxz_chunks, write_bpxz_file
+
+    sw = adapters_root / model_id / "sampler_weights"
+    target_dir = sw / dir_name
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        curr_plain_dir / "adapter_config.json", target_dir / "adapter_config.json"
+    )
+    prev_shards = sorted(prev_plain_dir.glob("*.safetensors"))
+    curr_shards = sorted(curr_plain_dir.glob("*.safetensors"))
+    assert len(prev_shards) == len(curr_shards) and curr_shards
+    for prev_f, curr_f in zip(prev_shards, curr_shards, strict=True):
+        prev_raw = prev_f.read_bytes()
+        curr_raw = curr_f.read_bytes()
+        (p_hlen,) = struct.unpack("<Q", prev_raw[:8])
+        (c_hlen,) = struct.unpack("<Q", curr_raw[:8])
+        prev_u8 = np.frombuffer(prev_raw, dtype=np.uint8, offset=8 + p_hlen).copy()
+        curr_u8 = np.frombuffer(curr_raw, dtype=np.uint8, offset=8 + c_hlen)
+        prefix = curr_raw[: 8 + c_hlen]
+        raw_sizes, enc_chunks = encode_bpxz_chunks(prev_u8, curr_u8)
+        prev_bpxz = prev_dir / f"{prev_f.name}.bpxz"
+        base_name = prev_bpxz.name if prev_bpxz.exists() else prev_f.name
+        base_rel = f"../{prev_dir.name}/{base_name}"
+        write_bpxz_file(
+            target_dir / f"{curr_f.name}.bpxz",
+            prefix,
+            base_rel,
+            raw_sizes,
+            enc_chunks,
+        )
+    return target_dir
+
+
 def _write_snapshot_symlink(
     adapters_root: Path,
     model_id: str,
@@ -231,6 +282,7 @@ def _write_snapshot_symlink(
 
 
 def _drive(config_name: str, run_id: str, stitch_run: dict) -> dict:
+    harness.install_overlays()
     from stitch.client import AdapterRejectedError, StitchClient
     from stitch.trainer import commit_adapters
 
@@ -365,8 +417,10 @@ def _drive(config_name: str, run_id: str, stitch_run: dict) -> dict:
     assert snap_gen["meta_info"]["completion_tokens"] > 0
     result["snapshot_on_same_pool"] = {"seq": snap_rep["seq"], "path": str(snap_phys)}
 
-    # 3. Update ONLY t0 and t1 to v2; verify t0/t1 report "2" while t2/t3 remain "1".
-    d0_v2 = _write_physical_adapter(adapters_root, "t0", ".v2.c2", version_dirs[1])
+    # 3. Update ONLY t0 (real BPXZ0002 multi-shard delta!) and t1 to v2; verify t0/t1 report "2" while t2/t3 remain "1".
+    d0_v2 = _write_bpxz_delta_adapter(
+        adapters_root, "t0", ".v2.c2", v1_dirs[0], version_dirs[0], version_dirs[1]
+    )
     d1_v2 = _write_physical_adapter(adapters_root, "t1", ".v2.c2", version_dirs[1])
     commit_adapters(None, str(d1_v2), [])
     for name, pdir in (("t0@@inflight", d0_v2), ("t1@@inflight", d1_v2)):
@@ -393,7 +447,10 @@ def _drive(config_name: str, run_id: str, stitch_run: dict) -> dict:
     d0_v3: Path | None = None
     for step_idx, vdir in enumerate((version_dirs[1], version_dirs[2]), start=2):
         if step_idx == 3:
-            d0_v3 = _write_physical_adapter(adapters_root, "t0", ".v3.c3", vdir)
+            # 2-hop BPXZ0002 delta chain (v1 keyframe -> v2 delta -> v3 delta).
+            d0_v3 = _write_bpxz_delta_adapter(
+                adapters_root, "t0", ".v3.c3", d0_v2, version_dirs[1], vdir
+            )
             commit_adapters(None, str(d0_v3), [])
             client.publish_adapter(
                 path=str(d0_v3),
@@ -473,6 +530,52 @@ def _drive(config_name: str, run_id: str, stitch_run: dict) -> dict:
         start_id=start_id,
     )
     result["withdraw_t3"] = del_rep
+
+    # 6b. Oversubscription (> MAX_LORAS=8) + concurrent volume.reload() vs lazy non-resident Volume reads.
+    extra_tenants = [f"t{i}" for i in range(4, 12)]
+    extra_dirs = [
+        _write_physical_adapter(adapters_root, name, ".v1.c1", version_dirs[0])
+        for name in extra_tenants
+    ]
+    d1_v3 = _write_physical_adapter(adapters_root, "t1", ".v3.c3", version_dirs[2])
+    commit_adapters(None, str(d1_v3), [])
+    for name, pdir in zip(extra_tenants, extra_dirs, strict=True):
+        client.publish_adapter(
+            path=str(pdir),
+            lora_name=f"{name}@@inflight",
+            weight_version="1",
+            start=-1,
+            start_id=start_id,
+        )
+    # Trigger lazy non-resident loads on Volume v2 while concurrently publishing t1 v3 (volume.reload()).
+    with concurrent.futures.ThreadPoolExecutor(max_workers=9) as oversub_pool:
+        sample_futs = [
+            oversub_pool.submit(_sample, f"{name}@@inflight", [600 + idx] * 64)
+            for idx, name in enumerate(extra_tenants)
+        ]
+        pub_fut = oversub_pool.submit(
+            client.publish_adapter,
+            path=str(d1_v3),
+            lora_name="t1@@inflight",
+            weight_version="3",
+            start=-1,
+            start_id=start_id,
+        )
+        oversub_vers = [f.result()["meta_info"]["weight_version"] for f in sample_futs]
+        pub_fut.result()
+    assert all(v == "1" for v in oversub_vers), oversub_vers
+    assert _sample("t1@@inflight", [650] * 64)["meta_info"]["weight_version"] == "3"
+    for name in extra_tenants:
+        client.withdraw_adapter(
+            lora_name=f"{name}@@inflight",
+            start=-1,
+            start_id=start_id,
+        )
+    result["oversub_concurrent_reload"] = {
+        "extra_tenants": len(extra_tenants),
+        "all_v1_served": True,
+        "t1_v3_served": True,
+    }
 
     # 7. Scale up a late-joining engine (2 -> 3) and verify it catches up on live inflight + snapshot!
     pool.autoscaler.update(min_containers=spec.engines + 1)
