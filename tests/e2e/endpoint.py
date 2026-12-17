@@ -157,10 +157,23 @@ def _train_against_run(
         if fast_upload
         else "stitch.trainer.commit_versions"
     )
+    eval_args = ""
+    if eval_url := stitch_run.get("eval_control_url"):
+        eval_jsonl = run_dir / "eval_prompts.jsonl"
+        src_prompts = Path(harness.DATA, "datasets/dapo-math-17k/dapo-math-17k.jsonl")
+        with src_prompts.open() as src, eval_jsonl.open("w") as dst:
+            for _, line in zip(range(8), src, strict=False):
+                dst.write(line)
+        eval_args = (
+            f"--eval-external-url {eval_url} "
+            f"--eval-interval 2 "
+            f"--eval-prompt-data dapo_eval {eval_jsonl} "
+            "--n-samples-per-eval-prompt 1 --eval-max-response-len 256 "
+        )
     disk_override = "--update-weight-disk-dir /tmp/versions " if fast_upload else ""
     base_args = (
         f"{harness.recipe_args(config, run_dir, setup.rollout, setup.loss)}"
-        f"{disk_override}--num-rollout {num_rollout} "
+        f"{disk_override}{eval_args}--num-rollout {num_rollout} "
         f"--rollout-external-url {stitch_run['control_url']} "
         f"--custom-update-weight-post-write-path {post_write} "
         "--no-save-optim "
@@ -220,6 +233,8 @@ def _train_against_run(
         for phase in phases:
             result[f"{phase}_served"] = _served(logs / f"{phase}.log")
             result[f"{phase}_syncs"] = harness.syncs(logs / f"{phase}.log")
+            if stitch_run.get("eval_control_url"):
+                result[f"{phase}_evals"] = _evals(logs / f"{phase}.log")
         (run_dir / "result.json").write_text(json.dumps(result, indent=1))
         harness.data.commit()
     return result
@@ -307,6 +322,18 @@ def _served(log: Path) -> dict[int, dict]:
         log.read_text(errors="replace"),
     )
     return {int(match[1]): ast.literal_eval(match[2]) for match in lines}
+
+
+def _evals(log: Path) -> dict[str, object]:
+    if not log.exists():
+        return {"versions": [], "logged": []}
+    text = log.read_text(errors="replace")
+    versions = [
+        int(m[1])
+        for m in re.finditer(r"the external eval pool serves version (\d+)", text)
+    ]
+    logged = [int(m[1]) for m in re.finditer(r"eval (\d+): \{", text)]
+    return {"versions": versions, "logged": logged}
 
 
 _IN_ENGINE = """
@@ -406,6 +433,7 @@ def main(
     num_rollout: int = NUM_ROLLOUT,
     codec: str = "",
     fast_upload: bool | None = None,
+    online_eval: bool = False,
     out: str = "",
 ):
     from stitch.run import PoolConfig, RunConfig, create_run
@@ -472,11 +500,37 @@ def main(
         ),
     )
     run = create_run(run_config)
+    eval_run = None
+    if online_eval:
+        eval_config = RunConfig(
+            run_id=f"endpoint-eval-{stamp}",
+            image=harness.MILES_IMAGE,
+            image_commands=harness.ENGINE_COMMANDS,
+            volumes=volumes,
+            checkpoint=f"{harness.CHECKPOINTS}/{e2e.rollout_checkpoint}",
+            versions=str(versions),
+            engine=SGLangConfig(
+                server_args=harness.server_args(e2e.engine_args), env=env
+            ),
+            pool=PoolConfig(
+                gpu=f"{e2e.gpu}:{e2e.engine_gpus}",
+                cpu=max(16, 8 * e2e.engine_gpus),
+                memory=max(131072, 65536 * e2e.engine_gpus),
+                min_containers=0,
+                max_containers=1,
+                scaledown_window=120,
+                experimental_options=(
+                    {"exclude_reserved_capacity": True} if e2e.engine_gpus == 8 else {}
+                ),
+            ),
+        )
+        eval_run = create_run(eval_config)
     stitch_run = {
         "control_url": run.url,
         "app_name": run_config.app_name,
         "versions_volume": run_config.versions_volume,
         "versions_prefix": versions_rel if use_fast_upload else "",
+        **({"eval_control_url": eval_run.url} if eval_run is not None else {}),
     }
     train = {"B200": train_b200, "B300": train_b300}[e2e.gpu]
     try:
@@ -510,13 +564,22 @@ def main(
                 }
     finally:
         run.stop()
+        if eval_run is not None:
+            eval_run.stop()
 
     if out:
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_text(json.dumps(result, indent=2) + "\n")
     shown = {"lora_slots": result.get("lora_slots"), **result}
     print(json.dumps(shown, indent=1)[:8000])
-    failures = _failures(run_setup, result, check_state, num_rollout, e2e.engine_gpus)
+    failures = _failures(
+        run_setup,
+        result,
+        check_state,
+        num_rollout,
+        e2e.engine_gpus,
+        online_eval=online_eval,
+    )
     if failures:
         raise SystemExit(f"endpoint e2e FAILED: {failures}")
     print("endpoint e2e passed")
@@ -528,6 +591,8 @@ def _failures(
     check_state: bool,
     num_rollout: int,
     engine_gpus: int = 1,
+    *,
+    online_eval: bool = False,
 ) -> list[str]:
     if result.get("error"):
         return [result["error"]]
@@ -546,6 +611,11 @@ def _failures(
         ]
         if missing:
             failures.append(f"{phase}: versions {missing} not served through /versions")
+    if online_eval:
+        for phase in firsts:
+            ev = result.get(f"{phase}_evals") or {}
+            if not ev.get("versions") or not ev.get("logged"):
+                failures.append(f"{phase}: online eval did not log metrics: {ev}")
     if setup.resume_at is not None and set(result["engines"]) & set(
         result["engines_at_end"]
     ):
