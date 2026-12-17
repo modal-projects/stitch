@@ -224,7 +224,7 @@ def _mutate_tensor(
 ):
     """Flips LSBs to produce an exact target changed-byte fraction without NaN/Inf corruption."""
     import numpy as np
-    from miles.utils.gpu_delta.publication import DTYPE_BYTES, FRAME_BYTES
+    from miles_gpu_delta.utils.publication import DTYPE_BYTES, FRAME_BYTES
 
     result = raw.copy()
     if force_scale_flip and dtype == "F32" and result.size >= 4:
@@ -259,7 +259,7 @@ def _group_key(name: str) -> tuple[int, int]:
 
 
 def _partition_plan(plan: list[dict], owner_count: int) -> list[dict]:
-    from miles.utils.gpu_delta.publication import DTYPE_BYTES
+    from miles_gpu_delta.utils.publication import DTYPE_BYTES
 
     groups: dict[tuple[int, int], list[dict]] = {}
     for tensor in plan:
@@ -308,8 +308,8 @@ def _encode_owner_worker(
         sys.path.insert(0, harness.MILES)
     import numpy as np
     import torch
-    from miles.utils.gpu_delta.encoder import GpuBatchEncoder
-    from miles.utils.gpu_delta.publication import FRAME_BYTES, PublicationWriter
+    from miles_gpu_delta.utils.encoder import GpuBatchEncoder
+    from miles_gpu_delta.utils.publication import FRAME_BYTES, PublicationWriter
 
     gpu = owner["gpu"]
     torch.cuda.set_device(gpu)
@@ -524,7 +524,7 @@ def _decode_throughput(log_text: str, windows: list[tuple[str, float, float]]) -
 
 
 def _publication_bytes(pub: dict) -> int:
-    from miles.utils.gpu_delta.publication import read_publication_metadata
+    from miles_gpu_delta.utils.publication import read_publication_metadata
 
     path = Path(pub["manifest_path"])
     manifest = read_publication_metadata(path)
@@ -543,10 +543,10 @@ def _bench(
     revisions = harness.install_overlays()
     sys.path.insert(0, harness.MILES)
 
-    from miles.backends.training_utils.weight_update.protocols.gpu_delta.session import (
+    from miles_gpu_delta.trainer.session import (
         activate_engine,
     )
-    from miles.utils.gpu_delta.publication import (
+    from miles_gpu_delta.utils.publication import (
         DTYPE_BYTES,
         checkpoint_plan_digest,
         read_checkpoint_plan,

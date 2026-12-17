@@ -35,9 +35,10 @@ MILES_BRANCH = os.environ.get("MILES_BRANCH", "stitch")
 SGLANG_SOURCE = os.environ.get("SGLANG_SOURCE")
 MILES_SOURCE = os.environ.get("MILES_SOURCE")
 
-MILES_IMAGE = os.environ.get("MILES_IMAGE", "radixark/miles:dev-202612151331")
+MILES_IMAGE = os.environ.get("MILES_IMAGE", "radixark/miles:dev-202612170955")
 MILES, MILES_OVERLAY = "/root/miles", "/root/miles-overlay"
-MILES_DIRS = ("miles", "miles_plugins", "scripts", "tools")
+MILES_DIRS = ("miles", "miles_plugins", "packages", "scripts", "tools")
+GPU_DELTA_PROTOCOL_PATH = "miles_gpu_delta.trainer.protocol.UpdateWeightFromGpuDelta"
 MEGATRON_PATH = "/root/Megatron-LM"
 SGLANG, SGLANG_OVERLAY = "/sgl-workspace/sglang/python/sglang", "/root/sglang-overlay"
 SGLANG_BUILD_PRODUCTS = (
@@ -184,7 +185,8 @@ ENGINE_COMMANDS = [
     f"&& cp -a /tmp/sglang/python/sglang/. {SGLANG}/ && rm -rf /tmp/sglang",
     f"git clone --filter=blob:none --no-checkout {MILES_REPO} /tmp/miles "
     f"&& git -C /tmp/miles checkout --quiet {REVISIONS['miles']} "
-    f"&& cp -a /tmp/miles/miles/. {MILES}/miles/ && rm -rf /tmp/miles",
+    f"&& python3 -m pip install --no-deps --no-build-isolation /tmp/miles/packages/miles-gpu-delta "
+    f"&& rm -rf /tmp/miles",
 ]
 
 app = modal.App("stitch-standalone-e2e", image=image)
@@ -451,6 +453,21 @@ def install_overlays() -> dict:
         shutil.copytree(f"{MILES_OVERLAY}/{directory}", f"{MILES}/{directory}")
     for path in Path(MILES_OVERLAY).glob("*.py"):
         shutil.copy2(path, f"{MILES}/{path.name}")
+    gpu_delta_pkg = Path(MILES, "packages", "miles-gpu-delta")
+    if gpu_delta_pkg.is_dir():
+        subprocess.run(
+            [
+                "python3",
+                "-m",
+                "pip",
+                "install",
+                "--no-deps",
+                "--no-build-isolation",
+                "-e",
+                str(gpu_delta_pkg),
+            ],
+            check=True,
+        )
     return json.loads(os.environ["E2E_REVISIONS"])
 
 
@@ -557,7 +574,7 @@ class Engine:
     def state(self) -> dict[str, dict[str, str]]:
         """Every tensor's SHA-256 checksum on each GPU, keyed by TP rank."""
         return tp_states(
-            self._post("/weights_checker", {"action": "state_checksum"})["ranks"]
+            self._post("/weights_checker", {"action": "kernel_state_checksum"})["ranks"]
         )
 
     def stop(self) -> None:
@@ -717,7 +734,7 @@ def recipe_args(
         f"{rollout}{loss}"
         "--optimizer adam --lr 1e-6 --lr-decay-style constant --weight-decay 0.1 "
         "--adam-beta1 0.9 --adam-beta2 0.98 "
-        f"--update-weight-transfer-mode {'disk-lora' if config.served_lora else 'gpu-delta'} "
+        f"{'--update-weight-transfer-mode disk-lora' if config.served_lora else f'--update-weight-transfer-mode custom --custom-weight-transfer-protocol-path {GPU_DELTA_PROTOCOL_PATH}'} "
         f"--update-weight-disk-dir {update_dir(config, run_dir)} "
         f"--actor-num-nodes {config.train_nodes} --actor-num-gpus-per-node {config.train_gpus} "
         f"--num-gpus-per-node {config.train_gpus} "

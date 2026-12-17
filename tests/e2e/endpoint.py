@@ -1,6 +1,6 @@
 """Tier 4 Stitch Endpoint E2E: Miles trains against a Stitch run while an engine joins.
 
-Verifies byte-exact `state_checksum` parity on every engine (including the late joiner and
+Verifies byte-exact `kernel_state_checksum` parity on every engine (including the late joiner and
 resumed runs) against a fresh reference engine loaded from the trainer's final save.
 
     modal run tests/e2e/endpoint.py --config glm5.3-flash-cut-nvfp4 --out report.json
@@ -345,7 +345,7 @@ if argv is None:
 _STATE_SCRIPT = (
     _IN_ENGINE
     + """
-upload(post("/weights_checker", {"action": "state_checksum"}))
+upload(post("/weights_checker", {"action": "kernel_state_checksum"}))
 """
 )
 
