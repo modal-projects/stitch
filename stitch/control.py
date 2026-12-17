@@ -365,7 +365,9 @@ class ControlService:
             self._set_head(version)
             for engine_id, engine in self.engines.items():
                 if engine.version > version or (
-                    engine.version == version and prev_pub != publication
+                    engine.version >= 0
+                    and prev_pub != publication
+                    and (incoming_kind != "lora" or engine.version == version)
                 ):
                     self.ending[engine_id] = f"the run resumed at {version}"
                     engine.open = False
@@ -791,9 +793,12 @@ class ControlService:
             and (
                 version > self.start_version
                 or (
-                    version == self.start_version
-                    and version >= 0
+                    version >= 0
                     and self.publication is not None
+                    and (
+                        self.publication.get("kind") != "lora"
+                        or version == self.start_version
+                    )
                 )
             )
         ):

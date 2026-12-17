@@ -36,9 +36,7 @@ def test_sglang_sync_delegates_to_miles_session_and_labels_only_last(
 ):
     activated: list[tuple[dict, str | None, str]] = []
 
-    fake_session = types.ModuleType(
-        "miles.backends.training_utils.weight_update.protocols.gpu_delta.session"
-    )
+    fake_session = types.ModuleType("miles_gpu_delta.trainer.session")
     fake_session.committed_endpoint = lambda info, participants, digest: (None, 0)
     fake_session.publication_chain = lambda root, pub, committed: [
         {"manifest": "s/v1/manifest.json", "target_version": 1},
@@ -52,20 +50,9 @@ def test_sglang_sync_delegates_to_miles_session_and_labels_only_last(
         return {"timings": {"pause_s": 0.015, "prepare_s": 0.4}}
 
     fake_session.activate_engine = fake_activate
-    for mod in (
-        "miles",
-        "miles.backends",
-        "miles.backends.training_utils",
-        "miles.backends.training_utils.weight_update",
-        "miles.backends.training_utils.weight_update.protocols",
-        "miles.backends.training_utils.weight_update.protocols.gpu_delta",
-    ):
+    for mod in ("miles_gpu_delta", "miles_gpu_delta.trainer"):
         monkeypatch.setitem(sys.modules, mod, types.ModuleType(mod))
-    monkeypatch.setitem(
-        sys.modules,
-        "miles.backends.training_utils.weight_update.protocols.gpu_delta.session",
-        fake_session,
-    )
+    monkeypatch.setitem(sys.modules, "miles_gpu_delta.trainer.session", fake_session)
 
     monkeypatch.setattr("autoinference_utils.endpoint.SGLangEndpoint", MagicMock())
     engine = SGLang(

@@ -819,6 +819,33 @@ def test_restart_same_version_retires_different_publication_but_keeps_same():
     assert "exit" not in service2.next("e2", 0, 0, sid_0)
 
 
+def test_anchor_invariant_resume_retires_lagging_gpu_delta_but_keeps_fresh_and_lora():
+    service = ControlService(_clocks(lease=2.0))
+    pub_a = {"manifest": "sA/weight_v000001/manifest.json"}
+    sid_a = service.start(1, pub_a)["start_id"]
+    assert service.open("e-lagging", 1, sid_a)["open"] is True
+    assert service.open("e-fresh", -1, None)["open"] is False
+
+    # Resuming a gpu-delta run at a higher version with a new stream retires lagging old-stream engines,
+    # while keeping fresh engines still on the HF base checkpoint.
+    pub_b = {"manifest": "sB/weight_v000001/manifest.json"}
+    service.start(3, pub_b)
+    assert "exit" in service.next("e-lagging", 1, 1, sid_a)
+    assert "exit" in service.open("e-late-lagging", 1, sid_a)
+    fresh = service.open("e-fresh", -1, None)
+    assert "exit" not in fresh and fresh["head"] == 3 and fresh["publication"] == pub_b
+
+    # Self-contained LoRA adapters do not require retiring lagging engines on resume.
+    lora_svc = ControlService(_clocks(lease=2.0))
+    lora_a = {"kind": "lora", "lora_name": "m", "path": "weight_v000001"}
+    sid_la = lora_svc.start(1, lora_a)["start_id"]
+    assert lora_svc.open("e-lora", 1, sid_la)["open"] is True
+    lora_b = {"kind": "lora", "lora_name": "m", "path": "weight_v000003"}
+    lora_svc.start(3, lora_b)
+    nxt = lora_svc.next("e-lora", 1, 1, sid_la)
+    assert "exit" not in nxt and nxt["head"] == 3 and nxt["publication"] == lora_b
+
+
 def test_publish_persistence_failure_does_not_advance_in_memory_head():
     persisted: dict = {}
     fail_once = {"fail": True}

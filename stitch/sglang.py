@@ -275,7 +275,7 @@ class SGLang:
                 **(reply.get("timings") or {}),
             }
 
-        from miles.backends.training_utils.weight_update.protocols.gpu_delta.session import (
+        from miles_gpu_delta.trainer.session import (
             activate_engine,
             committed_endpoint,
             publication_chain,
