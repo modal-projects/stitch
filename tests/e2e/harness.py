@@ -35,7 +35,7 @@ MILES_BRANCH = os.environ.get("MILES_BRANCH", "stitch")
 SGLANG_SOURCE = os.environ.get("SGLANG_SOURCE")
 MILES_SOURCE = os.environ.get("MILES_SOURCE")
 
-MILES_IMAGE = os.environ.get("MILES_IMAGE", "radixark/miles:dev-202612170955")
+MILES_IMAGE = os.environ.get("MILES_IMAGE", "radixark/miles:dev-202612182027")
 MILES, MILES_OVERLAY = "/root/miles", "/root/miles-overlay"
 MILES_DIRS = ("miles", "miles_plugins", "packages", "scripts", "tools")
 GPU_DELTA_PROTOCOL_PATH = "miles_gpu_delta.trainer.protocol.UpdateWeightFromGpuDelta"
@@ -75,10 +75,7 @@ LORA_SLOTS = frozenset(
     )
 )
 
-PIP_EXTRAS = (
-    "python3 -m pip install --no-deps nvidia-libnvcomp-cu13==6.0.0.12 "
-    "&& python3 -m pip install backports.zstd"
-)
+PIP_EXTRAS = "python3 -m pip install backports.zstd"
 
 
 def _revision(source: str) -> str:
@@ -185,7 +182,7 @@ ENGINE_COMMANDS = [
     f"&& cp -a /tmp/sglang/python/sglang/. {SGLANG}/ && rm -rf /tmp/sglang",
     f"git clone --filter=blob:none --no-checkout {MILES_REPO} /tmp/miles "
     f"&& git -C /tmp/miles checkout --quiet {REVISIONS['miles']} "
-    f"&& python3 -m pip install --no-deps --no-build-isolation /tmp/miles/packages/miles-gpu-delta "
+    f"&& cp -a /tmp/miles/packages/miles-gpu-delta/. {MILES}/packages/miles-gpu-delta/ "
     f"&& rm -rf /tmp/miles",
 ]
 
@@ -453,21 +450,6 @@ def install_overlays() -> dict:
         shutil.copytree(f"{MILES_OVERLAY}/{directory}", f"{MILES}/{directory}")
     for path in Path(MILES_OVERLAY).glob("*.py"):
         shutil.copy2(path, f"{MILES}/{path.name}")
-    gpu_delta_pkg = Path(MILES, "packages", "miles-gpu-delta")
-    if gpu_delta_pkg.is_dir():
-        subprocess.run(
-            [
-                "python3",
-                "-m",
-                "pip",
-                "install",
-                "--no-deps",
-                "--no-build-isolation",
-                "-e",
-                str(gpu_delta_pkg),
-            ],
-            check=True,
-        )
     return json.loads(os.environ["E2E_REVISIONS"])
 
 
