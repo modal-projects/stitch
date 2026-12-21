@@ -35,7 +35,7 @@ MILES_BRANCH = os.environ.get("MILES_BRANCH", "stitch")
 SGLANG_SOURCE = os.environ.get("SGLANG_SOURCE")
 MILES_SOURCE = os.environ.get("MILES_SOURCE")
 
-MILES_IMAGE = os.environ.get("MILES_IMAGE", "radixark/miles:dev-202612182027")
+MILES_IMAGE = os.environ.get("MILES_IMAGE", "radixark/miles:dev-202612211318")
 MILES, MILES_OVERLAY = "/root/miles", "/root/miles-overlay"
 MILES_DIRS = ("miles", "miles_plugins", "packages", "scripts", "tools")
 GPU_DELTA_PROTOCOL_PATH = "miles_gpu_delta.trainer.protocol.UpdateWeightFromGpuDelta"
@@ -819,11 +819,19 @@ def in_checkpoint_dtypes(save: Path, checkpoint: Path) -> Path:
                 for name in f.keys():
                     weight_map[name] = path.name
                     total_size += f.get_tensor(name).nbytes
+    replaced_stacked = {
+        f"{name.split('.experts.', 1)[0]}.experts.{proj}"
+        for name in present
+        if re.search(r"\.experts\.\d+\.", name)
+        for proj in ("gate_up_proj", "down_proj")
+    }
     extra_idx = 0
     for source in checkpoint_files:
         with safe_open(source, "pt") as f:
             missing = {
-                name: f.get_tensor(name) for name in f.keys() if name not in present
+                name: f.get_tensor(name)
+                for name in f.keys()
+                if name not in present and name not in replaced_stacked
             }
         if not missing:
             continue

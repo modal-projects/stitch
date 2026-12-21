@@ -1,10 +1,12 @@
 """Trainer-side Modal hooks used with Stitch."""
 
+import json
 import logging
 import os
 import queue
 import secrets
 import shutil
+import struct
 import threading
 import time
 from collections import deque
@@ -12,7 +14,7 @@ from pathlib import Path
 
 import modal
 
-from stitch.engine import _copy_tree_parallel
+from stitch.engine import _BPXZ_MAGICS, _copy_tree_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +81,27 @@ def _remote_version_dir(args: object, local: Path, prefix: str) -> str:
     return prefix or rel_dir
 
 
+def _is_keyframe_lora_dir(directory: Path) -> bool:
+    """True iff every `.bpxz` shard in `directory` is a standalone keyframe (`base_rel is None`)."""
+    for path in directory.iterdir():
+        if not path.name.endswith(".bpxz") or not path.is_file():
+            continue
+        try:
+            with open(path, "rb") as f:
+                head = f.read(12)
+                if len(head) < 12 or head[:8] not in _BPXZ_MAGICS:
+                    return False
+                (meta_len,) = struct.unpack("<I", head[8:12])
+                if meta_len == 0 or meta_len > (1 << 20):
+                    return False
+                meta = json.loads(f.read(meta_len).decode("utf-8"))
+        except (OSError, ValueError):
+            return False
+        if meta.get("base_rel") is not None:
+            return False
+    return True
+
+
 def upload_versions(args, version_dir: str, rollout_engines) -> None:
     """Uploads a locally staged version directory to STITCH_VERSIONS_VOLUME (Volume v2) via batch_upload."""
     if os.environ.get("LOCAL_RANK", "0") != "0":
@@ -98,7 +121,7 @@ def upload_versions(args, version_dir: str, rollout_engines) -> None:
     is_lora_dir = (local / "adapter_config.json").is_file()
     keep = int(os.environ.get("STITCH_VERSIONS_KEEP", str(_DEFAULT_VERSIONS_KEEP)))
     if is_lora_dir and keep > 0:
-        is_keyframe = not any(local.glob("*.bpxz"))
+        is_keyframe = _is_keyframe_lora_dir(local)
         if not _uploaded_versions or _uploaded_versions[-1][0] != remote_dir:
             _uploaded_versions.append((remote_dir, is_keyframe))
         latest_kf_idx = max(

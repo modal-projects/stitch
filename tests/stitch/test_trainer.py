@@ -183,6 +183,14 @@ def test_upload_versions_preserves_nested_stream_path_and_skips_pruning_fft(
     assert vol.remove_file.call_count == 0
 
 
+def _write_bpxz_header(path: Path, base_rel: str | None) -> None:
+    import json
+    import struct
+
+    meta = json.dumps({"base_rel": base_rel, "header_len": 0, "data_bytes": 0}).encode("utf-8")
+    path.write_bytes(b"BPXZ0002" + struct.pack("<I", len(meta)) + meta)
+
+
 def test_upload_versions_preserves_bpxz_keyframe_until_rollover(monkeypatch, tmp_path):
     batch = MagicMock()
     batch.__enter__.return_value = batch
@@ -195,22 +203,26 @@ def test_upload_versions_preserves_bpxz_keyframe_until_rollover(monkeypatch, tmp
     monkeypatch.setenv("LOCAL_RANK", "0")
     trainer._uploaded_versions.clear()
 
-    # v1=keyframe, v2..v4=BPXZ deltas -> must keep all 4 even with keep=2!
-    for step, is_delta in ((1, False), (2, True), (3, True), (4, True)):
+    # v1=compressed BPXZ keyframe (base_rel=None), v2..v4=BPXZ deltas -> must keep all 4 even with keep=2!
+    for step, base_rel in (
+        (1, None),
+        (2, "../v1/adapter_model-00000.safetensors.bpxz"),
+        (3, "../v2/adapter_model-00000.safetensors.bpxz"),
+        (4, "../v3/adapter_model-00000.safetensors.bpxz"),
+    ):
         d = tmp_path / f"v{step}"
         d.mkdir()
         (d / "adapter_config.json").write_text("{}")
-        shard = "adapter_model-00000.safetensors.bpxz" if is_delta else "adapter_model-00000.safetensors"
-        (d / shard).write_bytes(b"x")
+        _write_bpxz_header(d / "adapter_model-00000.safetensors.bpxz", base_rel)
         upload_versions({"update_weight_disk_dir": str(tmp_path)}, str(d), [])
     trainer._prune_queue.join()
     assert vol.remove_file.call_count == 0
 
-    # v5=plain keyframe rollover -> prunes v1..v3, leaving v4 & v5.
+    # v5=compressed BPXZ keyframe rollover (base_rel=None) -> prunes v1..v3, leaving v4 & v5.
     d5 = tmp_path / "v5"
     d5.mkdir()
     (d5 / "adapter_config.json").write_text("{}")
-    (d5 / "adapter_model-00000.safetensors").write_bytes(b"x")
+    _write_bpxz_header(d5 / "adapter_model-00000.safetensors.bpxz", None)
     upload_versions({"update_weight_disk_dir": str(tmp_path)}, str(d5), [])
     trainer._prune_queue.join()
     assert [call.args for call in vol.remove_file.call_args_list] == [

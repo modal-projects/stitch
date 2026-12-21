@@ -218,6 +218,29 @@ _QWEN3_6_NVFP4_ENGINE = (
 _ONE_NODE = dict(train_gpus=8, engine_gpus=1)
 _ONE_NODE_TOKENS = "--max-tokens-per-gpu 16384 "
 
+_QWEN4_TRAIN = (
+    "--megatron-to-hf-mode raw --model-name qwen4_exp --qkv-format thd "
+    "--linear-attention-backend flashqla "
+    "--custom-model-provider-path miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_model_provider "
+    "--tensor-model-parallel-size 1 --sequence-parallel --pipeline-model-parallel-size 1 "
+    "--context-parallel-size 1 --expert-model-parallel-size 4 --expert-tensor-parallel-size 1 "
+    "--recompute-granularity full --recompute-method uniform --recompute-num-layers 1 "
+    "--micro-batch-size 1 --max-tokens-per-gpu 8192 "
+    "--attention-dropout 0.0 --hidden-dropout 0.0 --attention-softmax-in-fp32 "
+    "--accumulate-allreduce-grads-in-fp32 "
+)
+_QWEN4_SERVE = (
+    "--trust-remote-code --tp-size 2 --ep-size 2 "
+    "--linear-attn-prefill-backend flashinfer "
+    "--chunked-prefill-size 8192 --disable-radix-cache --mem-fraction-static 0.7 "
+    "--watchdog-timeout 3600 "
+)
+_QWEN4_ENV = {
+    "HF_MODULES_CACHE": "/tmp/hf_modules",
+    "SGLANG_DISABLE_MULTIMEM_AG": "1",
+    "TORCHINDUCTOR_COMPILE_THREADS": "1",
+}
+
 _MUSE_SPARK_TRAIN = (
     "--tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 "
     "--context-parallel-size 4 --cp-comm-type a2a --expert-model-parallel-size 4 "
@@ -322,6 +345,17 @@ CONFIGS: dict[str, Config] = {
         train_args=_QWEN3_8_TRAIN + _ONE_NODE_TOKENS,
         engine_args="--tp-size 1 " + _QWEN3_5_ENGINE,
         **_ONE_NODE,
+    ),
+    "qwen4-35b-a3b-bf16": Config(
+        gpu="B200",
+        rollout_checkpoint="qwen4-35b-a3b",
+        trainer_checkpoint="qwen4-35b-a3b_torch_dist",
+        megatron_model_type="qwen4-35B-A3B",
+        train_gpus=4,
+        engine_gpus=2,
+        train_args=_QWEN4_TRAIN + "--use-precision-aware-optimizer " + _CPU_ADAM,
+        engine_args=_QWEN4_SERVE + "--moe-runner-backend flashinfer_trtllm ",
+        env=_QWEN4_ENV,
     ),
     "muse-spark-cut-bf16": Config(
         gpu="B300",
@@ -480,6 +514,14 @@ CONFIGS["dsv4.1-cut-bf16-lora-dp4"] = replace(
     "--mem-fraction-static 0.7 "
     + _DSV41_FULL_PREFILL
     + _lora_engine(2, targets=_DSV41_LORA_TARGETS),
+)
+CONFIGS["qwen4-35b-a3b-bf16-lora"] = replace(
+    CONFIGS["qwen4-35b-a3b-bf16"],
+    train_args=_QWEN4_TRAIN
+    + "--lora-rank 32 --lora-alpha 32 --lr 1e-5 --no-gradient-accumulation-fusion "
+    "--target-modules attn,mlp --experts-shared-outer-loras ",
+    engine_args=_QWEN4_SERVE + "--moe-runner-backend triton " + _lora_engine(2),
+    served_lora=True,
 )
 # Kimi-K3 non-merged LoRA serves the same NVFP4 checkpoint on the Marlin MoE runner.
 CONFIGS["kimi-k3-cut-nvfp4-lora"] = replace(
