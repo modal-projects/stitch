@@ -35,7 +35,7 @@ MILES_BRANCH = os.environ.get("MILES_BRANCH", "stitch")
 SGLANG_SOURCE = os.environ.get("SGLANG_SOURCE")
 MILES_SOURCE = os.environ.get("MILES_SOURCE")
 
-MILES_IMAGE = os.environ.get("MILES_IMAGE", "radixark/miles:dev-202612211318")
+MILES_IMAGE = os.environ.get("MILES_IMAGE", "radixark/miles:dev-202612232026")
 MILES, MILES_OVERLAY = "/root/miles", "/root/miles-overlay"
 MILES_DIRS = ("miles", "miles_plugins", "packages", "scripts", "tools")
 GPU_DELTA_PROTOCOL_PATH = "miles_gpu_delta.trainer.protocol.UpdateWeightFromGpuDelta"

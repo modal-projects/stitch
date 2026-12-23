@@ -247,8 +247,9 @@ def test_sglang_update_and_unload_lora(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("flag", ["--max-device-loras", "--max-loras-per-batch"])
 def test_sglang_multi_lora_mixed_batch_jit_warmup_runs_once_and_unloads_alias(
-    monkeypatch,
+    monkeypatch, flag
 ):
     monkeypatch.setattr("autoinference_utils.endpoint.SGLangEndpoint", MagicMock())
     engine = SGLang(
@@ -256,7 +257,7 @@ def test_sglang_multi_lora_mixed_batch_jit_warmup_runs_once_and_unloads_alias(
         -1,
         8000,
         SGLangConfig(
-            server_args={"--enable-lora": "", "--max-loras-per-batch": "8"},
+            server_args={"--enable-lora": "", flag: "8"},
             pause_mode="in_place",
         ),
         60,

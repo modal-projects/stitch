@@ -410,9 +410,9 @@ _EXPERT_LORA = _LORA + "--experts-shared-outer-loras "
 
 
 def _lora_engine(slots: int = 2, experts: bool = True, targets: str = "all") -> str:
-    """SGLang serving LoRA with `slots` adapters per batch (2 avoids base/adapter eviction)."""
+    """SGLang serving LoRA with `slots` device adapters (2 avoids base/adapter eviction)."""
     flags = (
-        f"--enable-lora --max-lora-rank 32 --max-loras-per-batch {slots} "
+        f"--enable-lora --max-lora-rank 32 --max-device-loras {slots} "
         f"--lora-target-modules {targets} --lora-backend triton "
     )
     return flags + (

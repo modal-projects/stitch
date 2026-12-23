@@ -50,7 +50,7 @@ Every Stitch Control and Inference endpoint is protected by **Modal Proxy Auth**
         https://<your-stitch-control-url>/info
    ```
 
-> **Pinned engine/trainer branches:** `v0.1.2` pairs with `modal-projects/sglang@stitch` and `modal-projects/miles@stitch` on top of `radixark/miles:dev-202612211318` (`miles-gpu-delta` and `nvidia-libnvcomp-cu13` ship preinstalled in the base image).
+> **Pinned engine/trainer branches:** `v0.1.2` pairs with `modal-projects/sglang@stitch` and `modal-projects/miles@stitch` on top of `radixark/miles:dev-202612232026` (`miles-gpu-delta` and `nvidia-libnvcomp-cu13` ship preinstalled in the base image).
 
 ---
 
@@ -65,7 +65,7 @@ from stitch import GpuOverride, PoolConfig, RunConfig, SGLangConfig, create_run
 run = create_run(
     RunConfig(
         run_id="qwen36-rl-01",
-        image="radixark/miles:dev-202612211318",  # or your Modal image ID (`im-...`) with sglang:stitch
+        image="radixark/miles:dev-202612232026",  # or your Modal image ID (`im-...`) with sglang:stitch
         volumes={
             "/checkpoints": "miles-checkpoints",
             "/versions": "stitch-versions-v2",
@@ -147,12 +147,12 @@ from stitch import PoolConfig, RunConfig, SGLangConfig, StitchClient, create_run
 run = create_run(
     RunConfig(
         run_id="multi-lora-pool-01",
-        image="radixark/miles:dev-202612211318",
+        image="radixark/miles:dev-202612232026",
         volumes={"/checkpoints": "miles-checkpoints", "/versions": "stitch-versions-v2", "/adapters": "stitch-adapters-v2"},
         checkpoint="/checkpoints/qwen3-6-35b-a3b-release-bf16",
         versions="/versions/multi-lora-pool-01",
         adapters="/adapters/multi-lora-pool-01",
-        engine=SGLangConfig(server_args={"--tp-size": "1", "--enable-lora": "", "--max-loras-per-batch": "8", "--max-lora-rank": "32"}),
+        engine=SGLangConfig(server_args={"--tp-size": "1", "--enable-lora": "", "--max-device-loras": "8", "--max-lora-rank": "32"}),
         pool=PoolConfig(gpu=["B200:1", "H200:1"], min_containers=2),
     )
 )

@@ -305,8 +305,10 @@ class SGLang:
         self.version = version
         return {"publications": len(chain), **reply["timings"]}
 
-    def _max_loras_per_batch(self) -> int:
-        raw = self.config.server_args.get("--max-loras-per-batch")
+    def _max_device_loras(self) -> int:
+        raw = self.config.server_args.get("--max-device-loras")
+        if raw is None:
+            raw = self.config.server_args.get("--max-loras-per-batch")
         if raw is None:
             return 1
         try:
@@ -316,7 +318,7 @@ class SGLang:
 
     def _warm_up_multi_lora(self, lora_name: str, lora_path: str) -> None:
         """Triggers lazy multi-LoRA mixed-batch (num_loras=2) Triton JIT once per engine."""
-        if self._multi_lora_warmed or self._max_loras_per_batch() < 2:
+        if self._multi_lora_warmed or self._max_device_loras() < 2:
             return
         with self._multi_lora_warmup_lock:
             if self._multi_lora_warmed:
