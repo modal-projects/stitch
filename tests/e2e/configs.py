@@ -250,6 +250,22 @@ _MUSE_SPARK_TRAIN = (
     "--use-distributed-optimizer "
 )
 
+_MUSE_GLIMMER_TRAIN = (
+    "--tensor-model-parallel-size 2 --sequence-parallel --pipeline-model-parallel-size 1 "
+    "--context-parallel-size 1 --qkv-format thd --attention-backend flash "
+    "--recompute-granularity full --recompute-method uniform --recompute-num-layers 1 "
+    "--micro-batch-size 1 --max-tokens-per-gpu 8192 "
+    "--accumulate-allreduce-grads-in-fp32 --use-distributed-optimizer "
+)
+_MUSE_GLIMMER_SERVE = (
+    "--tp-size 1 --language-model-only --dtype bfloat16 --kv-cache-dtype bfloat16 "
+    "--chunked-prefill-size 8192 --disable-radix-cache --mem-fraction-static 0.7 "
+)
+_MUSE_GLIMMER_DFLASH = (
+    "--speculative-algorithm DFLASH "
+    "--speculative-draft-model-path /checkpoints/muse-glimmer-1.5-30b-assistant "
+)
+
 _LORA = (
     "--lora-rank 32 --lora-alpha 32 --lr 1e-5 --no-gradient-accumulation-fusion "
     "--target-modules all-linear "
@@ -368,6 +384,26 @@ CONFIGS: dict[str, Config] = {
         engine_args=dp_attention(4)
         + "--enable-dp-lm-head --dtype bfloat16 --kv-cache-dtype bfloat16 --language-model-only "
         "--mem-fraction-static 0.8 ",
+    ),
+    "muse-glimmer-1.5-30b-bf16": Config(
+        gpu="B200",
+        rollout_checkpoint="muse-glimmer-1.5-30b-bf16",
+        trainer_checkpoint="muse-glimmer-1.5-30b-bf16",
+        megatron_model_type="muse-glimmer-1.5-30b",
+        train_gpus=4,
+        engine_gpus=1,
+        train_args=_MUSE_GLIMMER_TRAIN + "--use-precision-aware-optimizer " + _CPU_ADAM,
+        engine_args=_MUSE_GLIMMER_SERVE,
+    ),
+    "muse-glimmer-1.5-30b-bf16-dflash2": Config(
+        gpu="B200",
+        rollout_checkpoint="muse-glimmer-1.5-30b-bf16",
+        trainer_checkpoint="muse-glimmer-1.5-30b-bf16",
+        megatron_model_type="muse-glimmer-1.5-30b",
+        train_gpus=4,
+        engine_gpus=1,
+        train_args=_MUSE_GLIMMER_TRAIN + "--use-precision-aware-optimizer " + _CPU_ADAM,
+        engine_args=_MUSE_GLIMMER_SERVE + _MUSE_GLIMMER_DFLASH,
     ),
 }
 
@@ -532,4 +568,16 @@ CONFIGS["kimi-k3-cut-nvfp4-lora"] = replace(
     + _lora_engine(2, targets=_KIMI_K3_LORA_TARGETS),
     env={"SGLANG_K3_AR_FUSION": "0"},
     served_lora=True,
+)
+CONFIGS["muse-glimmer-1.5-30b-bf16-lora"] = replace(
+    CONFIGS["muse-glimmer-1.5-30b-bf16"],
+    train_args=_MUSE_GLIMMER_TRAIN + _LORA,
+    engine_args=_MUSE_GLIMMER_SERVE + _lora_engine(2, experts=False),
+    served_lora=True,
+)
+CONFIGS["muse-glimmer-1.5-30b-bf16-lora-dflash2"] = replace(
+    CONFIGS["muse-glimmer-1.5-30b-bf16-lora"],
+    engine_args=_MUSE_GLIMMER_SERVE
+    + _MUSE_GLIMMER_DFLASH
+    + _lora_engine(2, experts=False),
 )
