@@ -16,7 +16,7 @@ Autoscaled inference and rollout pools on Modal that follow one or more trainers
 
 ### 1. Install & Modal CLI
 ```bash
-uv add "stitch @ git+https://github.com/modal-projects/stitch@v0.1.2"
+uv add "stitch @ git+https://github.com/modal-projects/stitch@v0.1.3"
 modal setup
 ```
 
@@ -50,7 +50,7 @@ Every Stitch Control and Inference endpoint is protected by **Modal Proxy Auth**
         https://<your-stitch-control-url>/info
    ```
 
-> **Pinned engine/trainer branches:** `v0.1.2` pairs with `modal-projects/sglang@stitch` and `modal-projects/miles@stitch` on top of `radixark/miles:dev-202612232026` (`miles-gpu-delta` and `nvidia-libnvcomp-cu13` ship preinstalled in the base image).
+> **Pinned engine/trainer branches:** `v0.1.3` pairs with `modal-projects/sglang@stitch` and `modal-projects/miles@stitch` on top of `radixark/miles:dev-202612232026` (`miles-gpu-delta` and `nvidia-libnvcomp-cu13` ship preinstalled in the base image).
 
 ---
 
