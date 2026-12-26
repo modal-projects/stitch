@@ -222,7 +222,7 @@ class Control:
                     "gpu_delta": config.versions is not None,
                     "lora": config.versions is not None,
                     "adapters": config.adapters is not None,
-                    "lora_codecs": ["safetensors", "bpxz0002"],
+                    "lora_codecs": list(config.lora_codecs),
                 },
             }
 

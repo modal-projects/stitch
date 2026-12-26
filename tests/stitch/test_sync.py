@@ -330,3 +330,89 @@ def test_gpu_delta_sync_lifecycle_and_commit_ordering(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_multi_lora_sync_attach_codec_auto_commit_and_concurrency(tmp_path):
+    torch = pytest.importorskip("torch")
+    from concurrent.futures import ThreadPoolExecutor
+
+    codecs_advertised = [["safetensors"]]
+    announced: list[dict] = []
+    commit_calls = [0]
+    lock = threading.Lock()
+
+    def handler(method, path, body):
+        if path == "/info":
+            return 200, {
+                "inference_url": "https://pool.modal.run",
+                "capabilities": {
+                    "adapters": True,
+                    "lora_codecs": list(codecs_advertised[0]),
+                },
+            }
+        if path == "/adapters":
+            with lock:
+                announced.append(body)
+            return 200, {"seq": len(announced), "engines": {}}
+        return 404, {"detail": "not found"}
+
+    def custom_commit():
+        with lock:
+            commit_calls[0] += 1
+
+    server, url = _start_mock_control(handler)
+    try:
+        adapters_dir = tmp_path / "adapters"
+        sync = MultiLoraSync(
+            url,
+            adapters_dir,
+            codec="auto",
+            bpxz_min_bytes=0,
+            commit=custom_commit,
+        )
+        # Attach to an externally started pool without calling POST /start.
+        sync.attach("sid-external", inference_url="https://pool.modal.run")
+        caps = sync.refresh_capabilities()
+        assert caps["lora_codecs"] == ["safetensors"]
+        assert sync.start_id == "sid-external"
+
+        cfg = {"peft_type": "LORA", "r": 4, "lora_alpha": 4}
+        with sync.publish_adapter(
+            "tenant-a",
+            1,
+            adapter_config=cfg,
+            extra_files={"version.json": b'{"version":1}'},
+        ) as pub:
+            pub.submit("layer.0.lora_A.weight", torch.randn(4, 16, dtype=torch.bfloat16))
+        assert pub.metrics is not None
+        assert pub.metrics["codec"] == "safetensors"
+        staged_dir = adapters_dir / pub.publication["path"]
+        assert (staged_dir / "adapter_model.safetensors").is_file()
+        assert not (staged_dir / "adapter_model.safetensors.bpxz").exists()
+        assert (staged_dir / "version.json").read_bytes() == b'{"version":1}'
+        assert commit_calls[0] == 1
+
+        # Upgrade capabilities to bpxz0002 -> codec="auto" automatically switches to bpxz.
+        codecs_advertised[0] = ["safetensors", "bpxz0002"]
+        sync.refresh_capabilities()
+
+        # Publish multiple adapters concurrently to verify thread-safe staging & locking.
+        def _pub_one(idx: int) -> str:
+            aid = f"tenant-{idx}"
+            with sync.publish_adapter(aid, 1, adapter_config=cfg) as p:
+                p.submit(
+                    "layer.0.lora_A.weight",
+                    torch.full((4, 16), float(idx), dtype=torch.bfloat16),
+                )
+            assert p.metrics is not None
+            return str(p.metrics["codec"])
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(_pub_one, range(4)))
+        assert results == ["bpxz"] * 4
+        assert commit_calls[0] == 5
+        assert len(announced) == 5
+        assert all(call["start_id"] == "sid-external" for call in announced)
+    finally:
+        server.shutdown()
+        server.server_close()

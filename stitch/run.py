@@ -112,6 +112,7 @@ class RunConfig:
     adapters: str | None = None
     image_commands: list[str] = field(default_factory=list)
     compile_cache: str | None = "stitch-compile-cache"
+    lora_codecs: list[str] = field(default_factory=lambda: ["safetensors", "bpxz0002"])
     clocks: Clocks = Clocks()
 
     def __post_init__(self):

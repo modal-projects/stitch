@@ -19,6 +19,7 @@ import json
 import os
 import secrets
 import shutil
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
@@ -44,7 +45,18 @@ if TYPE_CHECKING:
     import torch
 
 UploadMode = Literal["auto", "commit", "batch_upload", "none"]
-LoraCodec = Literal["bpxz", "safetensors"]
+LoraCodec = Literal["auto", "bpxz", "safetensors"]
+
+
+def _resolve_lora_codec(
+    codec: LoraCodec, capabilities: Mapping[str, Any]
+) -> Literal["bpxz", "safetensors"]:
+    if codec in ("bpxz", "safetensors"):
+        return codec
+    lora_codecs = capabilities.get("lora_codecs")
+    if lora_codecs is None:
+        return "bpxz"
+    return "bpxz" if "bpxz0002" in lora_codecs else "safetensors"
 
 
 # ---------------------------------------------------------------------------
@@ -134,15 +146,21 @@ def _sync_dir_to_volume(
     prefix: str,
     upload_mode: UploadMode,
     process_group: Any,
+    commit: Callable[[], None] | None = None,
     coalesce_adapters: bool = False,
     prune_lora_keep: int = 0,
 ) -> None:
     """Make ``local_dir`` visible to Stitch engines across all trainer nodes."""
+    is_local_root = os.environ.get("LOCAL_RANK", "0") == "0"
+    if commit is not None:
+        if is_local_root:
+            commit()
+        _dist_barrier(process_group)
+        return
     mode = _resolve_upload_mode(upload_mode, local_root, volume_name)
     if mode == "none" or volume_name is None:
         _dist_barrier(process_group)
         return
-    is_local_root = os.environ.get("LOCAL_RANK", "0") == "0"
     if mode == "commit":
         if is_local_root:
             if coalesce_adapters:
@@ -176,6 +194,11 @@ class _BaseSync:
         proxy_key: str | None = None,
         proxy_secret: str | None = None,
         timeout: float = 300.0,
+        start_id: str | None = None,
+        start_version: int | None = None,
+        head_version: int | None = None,
+        inference_url: str | None = None,
+        capabilities: Mapping[str, Any] | None = None,
     ) -> None:
         self.client = StitchClient(
             control_url,
@@ -184,11 +207,13 @@ class _BaseSync:
             timeout=timeout,
         )
         self._process_group = process_group
-        self.inference_url: str | None = None
-        self.capabilities: dict[str, Any] = {}
-        self._start_version: int | None = None
-        self._start_id: str | None = None
-        self._head_version: int | None = None
+        self.inference_url: str | None = inference_url
+        self.capabilities: dict[str, Any] = dict(capabilities) if capabilities else {}
+        self._start_version: int | None = start_version
+        self._start_id: str | None = start_id
+        self._head_version: int | None = (
+            head_version if head_version is not None else start_version
+        )
 
     @property
     def start_id(self) -> str | None:
@@ -197,6 +222,34 @@ class _BaseSync:
     @property
     def head_version(self) -> int | None:
         return self._head_version
+
+    def attach(
+        self,
+        start_id: str,
+        *,
+        start_version: int = -1,
+        head_version: int | None = None,
+        inference_url: str | None = None,
+        capabilities: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Attach to an already-started Stitch pool without issuing ``POST /start``."""
+        self._start_id = start_id
+        self._start_version = start_version
+        self._head_version = (
+            start_version if head_version is None else head_version
+        )
+        if inference_url is not None:
+            self.inference_url = inference_url
+        if capabilities is not None:
+            self.capabilities = dict(capabilities)
+
+    def refresh_capabilities(self) -> dict[str, Any]:
+        """Fetch and broadcast ``GET /info`` capabilities and inference URL."""
+        info = _dist_on_root(self.client.info, self._process_group)
+        if info.get("inference_url"):
+            self.inference_url = info["inference_url"]
+        self.capabilities = dict(info.get("capabilities") or {})
+        return self.capabilities
 
     def report_steps(self, seconds: float, waited: float, consumed: int) -> dict:
         """Reports one trainer step to Stitch's autoscaler (rank 0 only)."""
@@ -260,6 +313,7 @@ class GpuDeltaSync(_BaseSync):
         versions_volume: str | None = None,
         versions_prefix: str = "",
         upload_mode: UploadMode = "auto",
+        commit: Callable[[], None] | None = None,
         process_group: Any = None,
         buffer_size: int = 512 << 20,
         codec: str | None = None,
@@ -269,6 +323,11 @@ class GpuDeltaSync(_BaseSync):
         proxy_key: str | None = None,
         proxy_secret: str | None = None,
         timeout: float = 300.0,
+        start_id: str | None = None,
+        start_version: int | None = None,
+        head_version: int | None = None,
+        inference_url: str | None = None,
+        capabilities: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(
             control_url,
@@ -276,6 +335,11 @@ class GpuDeltaSync(_BaseSync):
             proxy_key=proxy_key,
             proxy_secret=proxy_secret,
             timeout=timeout,
+            start_id=start_id,
+            start_version=start_version,
+            head_version=head_version,
+            inference_url=inference_url,
+            capabilities=capabilities,
         )
         from miles_gpu_delta.trainer.publisher import GpuDeltaPublisher
 
@@ -283,6 +347,7 @@ class GpuDeltaSync(_BaseSync):
         self._versions_volume = versions_volume
         self._versions_prefix = versions_prefix.strip("/")
         self._upload_mode: UploadMode = upload_mode
+        self._commit = commit
         self._publisher = GpuDeltaPublisher(
             hf_checkpoint=hf_checkpoint,
             output_dir=self._versions_dir,
@@ -311,6 +376,7 @@ class GpuDeltaSync(_BaseSync):
             prefix=self._versions_prefix,
             upload_mode=self._upload_mode,
             process_group=self._process_group,
+            commit=self._commit,
         )
 
     def start(
@@ -484,7 +550,8 @@ class LoraSync(_BaseSync):
         versions_volume: str | None = None,
         versions_prefix: str = "",
         upload_mode: UploadMode = "auto",
-        codec: LoraCodec = "bpxz",
+        commit: Callable[[], None] | None = None,
+        codec: LoraCodec = "auto",
         keyframe_interval: int = 32,
         bpxz_min_bytes: int = 16 << 20,
         keep: int = 16,
@@ -492,6 +559,11 @@ class LoraSync(_BaseSync):
         proxy_key: str | None = None,
         proxy_secret: str | None = None,
         timeout: float = 300.0,
+        start_id: str | None = None,
+        start_version: int | None = None,
+        head_version: int | None = None,
+        inference_url: str | None = None,
+        capabilities: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(
             control_url,
@@ -499,21 +571,27 @@ class LoraSync(_BaseSync):
             proxy_key=proxy_key,
             proxy_secret=proxy_secret,
             timeout=timeout,
+            start_id=start_id,
+            start_version=start_version,
+            head_version=head_version,
+            inference_url=inference_url,
+            capabilities=capabilities,
         )
-        if codec not in ("bpxz", "safetensors"):
+        if codec not in ("auto", "bpxz", "safetensors"):
             raise ValueError(
-                f"Unsupported LoRA codec {codec!r}; expected 'bpxz' or 'safetensors'"
+                f"Unsupported LoRA codec {codec!r}; expected 'auto', 'bpxz', or 'safetensors'"
             )
         self._lora_name = lora_name
         self._versions_dir = Path(versions_dir)
         self._versions_volume = versions_volume
         self._versions_prefix = versions_prefix.strip("/")
         self._upload_mode: UploadMode = upload_mode
+        self._commit = commit
         self._codec: LoraCodec = codec
         self._keep = keep
         self._stager = PinnedStagingBuffer()
         self._encoder = BpxzShardEncoder(
-            enabled=(codec == "bpxz"),
+            enabled=(codec != "safetensors"),
             min_bytes=bpxz_min_bytes,
             keyframe_interval=keyframe_interval,
         )
@@ -594,7 +672,8 @@ class LoraSync(_BaseSync):
                 if world == 1
                 else f"adapter_model-r{rank:05d}.safetensors"
             )
-            if self._codec == "bpxz":
+            effective_codec = _resolve_lora_codec(self._codec, self.capabilities)
+            if effective_codec == "bpxz":
                 out_path, is_keyframe = self._encoder.write_shard(
                     version_dir,
                     version_name,
@@ -629,6 +708,7 @@ class LoraSync(_BaseSync):
                 prefix=self._versions_prefix,
                 upload_mode=self._upload_mode,
                 process_group=self._process_group,
+                commit=self._commit,
                 prune_lora_keep=self._keep,
             )
             sync_io_s = time.monotonic() - t_io
@@ -689,7 +769,8 @@ class MultiLoraSync(_BaseSync):
         adapters_volume: str | None = None,
         adapters_prefix: str = "",
         upload_mode: UploadMode = "auto",
-        codec: LoraCodec = "bpxz",
+        commit: Callable[[], None] | None = None,
+        codec: LoraCodec = "auto",
         keyframe_interval: int = 32,
         bpxz_min_bytes: int = 16 << 20,
         keep: int = 2,
@@ -697,6 +778,9 @@ class MultiLoraSync(_BaseSync):
         proxy_key: str | None = None,
         proxy_secret: str | None = None,
         timeout: float = 300.0,
+        start_id: str | None = None,
+        inference_url: str | None = None,
+        capabilities: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(
             control_url,
@@ -704,32 +788,66 @@ class MultiLoraSync(_BaseSync):
             proxy_key=proxy_key,
             proxy_secret=proxy_secret,
             timeout=timeout,
+            start_id=start_id,
+            start_version=-1 if start_id is not None else None,
+            head_version=-1 if start_id is not None else None,
+            inference_url=inference_url,
+            capabilities=capabilities,
         )
-        if codec not in ("bpxz", "safetensors"):
+        if codec not in ("auto", "bpxz", "safetensors"):
             raise ValueError(
-                f"Unsupported LoRA codec {codec!r}; expected 'bpxz' or 'safetensors'"
+                f"Unsupported LoRA codec {codec!r}; expected 'auto', 'bpxz', or 'safetensors'"
             )
         self._adapters_dir = Path(adapters_dir)
         self._adapters_volume = adapters_volume
         self._adapters_prefix = adapters_prefix.strip("/")
         self._upload_mode: UploadMode = upload_mode
+        self._commit = commit
         self._codec: LoraCodec = codec
         self._keyframe_interval = keyframe_interval
         self._bpxz_min_bytes = bpxz_min_bytes
         self._keep = keep
-        self._stager = PinnedStagingBuffer()
+        self._state_lock = threading.Lock()
+        self._stager_pool: list[PinnedStagingBuffer] = []
         self._encoders: dict[str, BpxzShardEncoder] = {}
+        self._adapter_locks: dict[str, threading.Lock] = {}
+
+    def _adapter_lock(self, adapter_id: str) -> threading.Lock:
+        with self._state_lock:
+            lock = self._adapter_locks.get(adapter_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._adapter_locks[adapter_id] = lock
+            return lock
+
+    @contextmanager
+    def _borrow_stager(self) -> Iterator[PinnedStagingBuffer]:
+        with self._state_lock:
+            stager = (
+                self._stager_pool.pop()
+                if self._stager_pool
+                else PinnedStagingBuffer()
+            )
+        try:
+            stager.reset()
+            yield stager
+        finally:
+            stager.reset()
+            with self._state_lock:
+                if len(self._stager_pool) < 8:
+                    self._stager_pool.append(stager)
 
     def _encoder_for(self, adapter_id: str) -> BpxzShardEncoder:
-        enc = self._encoders.get(adapter_id)
-        if enc is None:
-            enc = BpxzShardEncoder(
-                enabled=(self._codec == "bpxz"),
-                min_bytes=self._bpxz_min_bytes,
-                keyframe_interval=self._keyframe_interval,
-            )
-            self._encoders[adapter_id] = enc
-        return enc
+        with self._state_lock:
+            enc = self._encoders.get(adapter_id)
+            if enc is None:
+                enc = BpxzShardEncoder(
+                    enabled=(self._codec != "safetensors"),
+                    min_bytes=self._bpxz_min_bytes,
+                    keyframe_interval=self._keyframe_interval,
+                )
+                self._encoders[adapter_id] = enc
+            return enc
 
     def start(self) -> str:
         """Start or resume the Stitch pool in multi-LoRA (``kind='adapters'``) mode."""
@@ -762,102 +880,112 @@ class MultiLoraSync(_BaseSync):
         snapshot: bool = False,
         force_keyframe: bool = False,
         keep: int | None = None,
+        extra_files: Mapping[str, bytes] | None = None,
     ) -> Iterator[LoraSyncSession]:
         """Stage one adapter version into an immutable directory and announce via ``POST /adapters``."""
         if self._start_id is None:
-            raise RuntimeError("Call start() before publish_adapter()")
+            raise RuntimeError("Call start() or attach() before publish_adapter()")
         _validate_adapter_id(adapter_id)
         if isinstance(version, bool) or not isinstance(version, int) or version < 0:
             raise ValueError(f"version must be a non-negative int, got {version!r}")
 
         started = time.monotonic()
-        self._stager.reset()
-        session = LoraSyncSession(self._stager)
-        yield session
-        self._stager.synchronize()
+        with self._borrow_stager() as stager:
+            session = LoraSyncSession(stager)
+            yield session
+            stager.synchronize()
 
-        rank = _dist_rank(self._process_group)
-        world = _dist_world_size(self._process_group)
-        tag = _dist_broadcast_obj(
-            secrets.token_hex(4) if rank == 0 else "", self._process_group
-        )
-        sw_dir = self._adapters_dir / adapter_id / "sampler_weights"
-        version_name = f".v{version:06d}-{tag}"
-        target_dir = sw_dir / version_name
-        if rank == 0:
-            target_dir.mkdir(parents=True, exist_ok=True)
-        _dist_barrier(self._process_group)
-
-        written_bytes = 0
-        is_keyframe = True
-        if session._tensors:
-            shard_name = (
-                "adapter_model.safetensors"
-                if world == 1
-                else f"adapter_model-r{rank:05d}.safetensors"
+            rank = _dist_rank(self._process_group)
+            world = _dist_world_size(self._process_group)
+            tag = _dist_broadcast_obj(
+                secrets.token_hex(4) if rank == 0 else "", self._process_group
             )
-            if self._codec == "bpxz":
-                out_path, is_keyframe = self._encoder_for(adapter_id).write_shard(
-                    target_dir,
-                    version_name,
-                    shard_name,
-                    session._tensors,
-                    force_keyframe=force_keyframe or snapshot,
-                )
-            else:
-                out_path = target_dir / shard_name
-                write_safetensors_file(out_path, session._tensors)
-            written_bytes = out_path.stat().st_size
+            sw_dir = self._adapters_dir / adapter_id / "sampler_weights"
+            version_name = f".v{version:06d}-{tag}"
+            target_dir = sw_dir / version_name
+            if rank == 0:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            _dist_barrier(self._process_group)
 
-        _dist_barrier(self._process_group)
-        if rank == 0:
-            (target_dir / "adapter_config.json").write_text(
-                json.dumps(dict(adapter_config), indent=2), encoding="utf-8"
-            )
-            if not snapshot:
-                _prune_old_lora_dirs(
-                    sw_dir,
-                    self._keep if keep is None else keep,
-                    prefix=".v",
-                    exclude=target_dir,
-                )
-        _dist_barrier(self._process_group)
-        export_s = time.monotonic() - started
+            effective_codec = _resolve_lora_codec(self._codec, self.capabilities)
+            written_bytes = 0
+            is_keyframe = True
+            adapter_lock = self._adapter_lock(adapter_id)
+            with adapter_lock:
+                if session._tensors:
+                    shard_name = (
+                        "adapter_model.safetensors"
+                        if world == 1
+                        else f"adapter_model-r{rank:05d}.safetensors"
+                    )
+                    if effective_codec == "bpxz":
+                        out_path, is_keyframe = self._encoder_for(
+                            adapter_id
+                        ).write_shard(
+                            target_dir,
+                            version_name,
+                            shard_name,
+                            session._tensors,
+                            force_keyframe=force_keyframe or snapshot,
+                        )
+                    else:
+                        out_path = target_dir / shard_name
+                        write_safetensors_file(out_path, session._tensors)
+                    written_bytes = out_path.stat().st_size
 
-        try:
-            t_io = time.monotonic()
-            _sync_dir_to_volume(
-                target_dir,
-                self._adapters_dir,
-                volume_name=self._adapters_volume,
-                prefix=self._adapters_prefix,
-                upload_mode=self._upload_mode,
-                process_group=self._process_group,
-                coalesce_adapters=True,
-            )
-            sync_io_s = time.monotonic() - t_io
+                _dist_barrier(self._process_group)
+                if rank == 0:
+                    if extra_files:
+                        for fname, payload in extra_files.items():
+                            (target_dir / fname).write_bytes(payload)
+                    (target_dir / "adapter_config.json").write_text(
+                        json.dumps(dict(adapter_config), indent=2), encoding="utf-8"
+                    )
+                    if not snapshot:
+                        _prune_old_lora_dirs(
+                            sw_dir,
+                            self._keep if keep is None else keep,
+                            prefix=".v",
+                            exclude=target_dir,
+                        )
+                _dist_barrier(self._process_group)
+                export_s = time.monotonic() - started
 
-            rel_path = f"{adapter_id}/sampler_weights/{version_name}"
-            effective_name = None if snapshot else (lora_name or adapter_id)
-            weight_version = None if snapshot else str(version)
-            start_id = self._start_id
-            t_barrier = time.monotonic()
-            barrier = _dist_on_root(
-                lambda: self.client.publish_adapter(
-                    path=rel_path,
-                    lora_name=effective_name,
-                    weight_version=weight_version,
-                    withdrawn=False,
-                    start=-1,
-                    start_id=start_id,
-                ),
-                self._process_group,
-            )
-            barrier_s = time.monotonic() - t_barrier
-        except Exception:
-            if (enc := self._encoders.get(adapter_id)) is not None:
-                enc.reset()
-            raise
+                try:
+                    t_io = time.monotonic()
+                    _sync_dir_to_volume(
+                        target_dir,
+                        self._adapters_dir,
+                        volume_name=self._adapters_volume,
+                        prefix=self._adapters_prefix,
+                        upload_mode=self._upload_mode,
+                        process_group=self._process_group,
+                        commit=self._commit,
+                        coalesce_adapters=True,
+                    )
+                    sync_io_s = time.monotonic() - t_io
+
+                    rel_path = f"{adapter_id}/sampler_weights/{version_name}"
+                    effective_name = None if snapshot else (lora_name or adapter_id)
+                    weight_version = None if snapshot else str(version)
+                    start_id = self._start_id
+                    t_barrier = time.monotonic()
+                    barrier = _dist_on_root(
+                        lambda: self.client.publish_adapter(
+                            path=rel_path,
+                            lora_name=effective_name,
+                            weight_version=weight_version,
+                            withdrawn=False,
+                            start=-1,
+                            start_id=start_id,
+                        ),
+                        self._process_group,
+                    )
+                    barrier_s = time.monotonic() - t_barrier
+                except Exception:
+                    if (enc := self._encoders.get(adapter_id)) is not None:
+                        enc.reset()
+                    raise
         session.publication = {
             "path": rel_path,
             "lora_name": effective_name,
@@ -870,6 +998,7 @@ class MultiLoraSync(_BaseSync):
             "barrier_s": barrier_s,
             "wire_bytes": float(written_bytes),
             "is_keyframe": float(is_keyframe),
+            "codec": effective_codec,
         }
 
     def withdraw_adapter(
@@ -881,16 +1010,20 @@ class MultiLoraSync(_BaseSync):
     ) -> dict:
         """Withdraw (unload) a multi-LoRA adapter across serving engines and drop encoder state."""
         if self._start_id is None:
-            raise RuntimeError("Call start() before withdraw_adapter()")
-        self._encoders.pop(adapter_id, None)
-        effective_name = lora_name if path is not None else (lora_name or adapter_id)
-        start_id = self._start_id
-        return _dist_on_root(
-            lambda: self.client.withdraw_adapter(
-                path=path,
-                lora_name=effective_name,
-                start=-1,
-                start_id=start_id,
-            ),
-            self._process_group,
-        )
+            raise RuntimeError("Call start() or attach() before withdraw_adapter()")
+        with self._adapter_lock(adapter_id):
+            with self._state_lock:
+                self._encoders.pop(adapter_id, None)
+            effective_name = (
+                lora_name if path is not None else (lora_name or adapter_id)
+            )
+            start_id = self._start_id
+            return _dist_on_root(
+                lambda: self.client.withdraw_adapter(
+                    path=path,
+                    lora_name=effective_name,
+                    start=-1,
+                    start_id=start_id,
+                ),
+                self._process_group,
+            )
