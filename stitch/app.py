@@ -35,7 +35,9 @@ config = RunConfig.from_json(os.environ["STITCH_RUN"])
 ENV = {"STITCH_RUN": os.environ["STITCH_RUN"]}
 # Engines only read run Volumes; read-only mounts reload without committing first.
 # The versions and adapters Volumes always use Modal VolumeFS v2 for fast writes and parallel reads.
-versions_mount = config.mount_of(config.versions)
+versions_mount = (
+    config.mount_of(config.versions) if config.versions is not None else None
+)
 adapters_mount = (
     config.mount_of(config.adapters) if config.adapters is not None else None
 )
@@ -46,7 +48,7 @@ volumes = {
     ).with_mount_options(read_only=True)
     for mount, name in config.volumes.items()
 }
-versions_volume = volumes[versions_mount]
+versions_volume = volumes[versions_mount] if versions_mount is not None else None
 adapters_volume = (
     modal.Volume.from_name(config.adapters_volume, version=2).with_mount_options(
         read_only=True
@@ -214,7 +216,15 @@ class Control:
 
         @web.get("/info")
         def info() -> dict:
-            return {"inference_url": self.pool.get_url()}
+            return {
+                "inference_url": self.pool.get_url(),
+                "capabilities": {
+                    "gpu_delta": config.versions is not None,
+                    "lora": config.versions is not None,
+                    "adapters": config.adapters is not None,
+                    "lora_codecs": ["safetensors", "bpxz0002"],
+                },
+            }
 
         @web.post("/start")
         def start(body: dict) -> dict:
@@ -508,8 +518,8 @@ class EnginePool:
         self.container = EngineContainer(
             engine,
             control,
-            Path(config.versions),
-            versions_volume.reload,
+            Path(config.versions) if config.versions is not None else None,
+            versions_volume.reload if versions_volume is not None else None,
             adapter_stage=adapter_stage,
             gpu=gpu_name,
         )

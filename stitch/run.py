@@ -106,15 +106,17 @@ class RunConfig:
     image: str
     volumes: dict[str, str]
     checkpoint: str
-    versions: str
     engine: SGLangConfig
     pool: PoolConfig
+    versions: str | None = None
     adapters: str | None = None
     image_commands: list[str] = field(default_factory=list)
     compile_cache: str | None = "stitch-compile-cache"
     clocks: Clocks = Clocks()
 
     def __post_init__(self):
+        if self.versions is None and self.adapters is None:
+            raise ValueError("at least one of versions or adapters must be set")
         if self.adapters is not None:
             if self.engine.attention_dp:
                 raise ValueError(
@@ -137,9 +139,13 @@ class RunConfig:
         return f"stitch-{self.run_id}"
 
     @property
-    def versions_volume(self) -> str:
+    def versions_volume(self) -> str | None:
         """The Volume the trainer commits each version to and the engines reload: STITCH_VERSIONS_VOLUME."""
-        return self.volumes[self.mount_of(self.versions)]
+        return (
+            None
+            if self.versions is None
+            else self.volumes[self.mount_of(self.versions)]
+        )
 
     @property
     def adapters_volume(self) -> str | None:
@@ -216,12 +222,7 @@ class Run:
         publication: dict | None = None,
     ) -> dict:
         """The head, how many engines serve each version, per-engine status, and GPUs."""
-        if (
-            start is None
-            and start_id is None
-            and head is None
-            and publication is None
-        ):
+        if start is None and start_id is None and head is None and publication is None:
             return modal.Cls.from_name(self.app_name, "Control")().status.remote()
         return self.client().status(
             start=start, start_id=start_id, head=head, publication=publication
@@ -337,7 +338,10 @@ def stop_run(
 def create_run(config: RunConfig) -> Run:
     """Deploys the run's app, or reuses an identical deployment; a different config needs a new run_id."""
     checkpoint_volume = config.volumes[config.mount_of(config.checkpoint)]
-    if config.versions_volume == checkpoint_volume:
+    if (
+        config.versions_volume is not None
+        and config.versions_volume == checkpoint_volume
+    ):
         warnings.warn(
             f"versions and the checkpoint share the Volume {checkpoint_volume}: reloading that Volume "
             "evicts the checkpoint page cache (~0.08 s/GB), delaying the first version. Put versions "

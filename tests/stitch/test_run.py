@@ -242,3 +242,19 @@ def test_stop_run_and_run_stop(monkeypatch):
 
     # Already-stopped app is ignored cleanly.
     stop_run("missing")
+
+
+def test_run_config_allows_adapters_without_versions_and_rejects_neither():
+    cfg = _config(
+        volumes={"/checkpoints": "miles-checkpoints", "/adapters": "stitch-adapters"},
+        versions=None,
+        adapters="/adapters/r1",
+        engine=SGLangConfig(server_args={"--tp-size": "4", "--enable-lora": ""}),
+    )
+    assert cfg.versions is None
+    assert cfg.versions_volume is None
+    assert cfg.adapters_volume == "stitch-adapters"
+    assert RunConfig.from_json(cfg.to_json()) == cfg
+
+    with pytest.raises(ValueError, match="versions or adapters"):
+        _config(versions=None, adapters=None)

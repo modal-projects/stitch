@@ -618,8 +618,8 @@ class EngineContainer:
         self,
         engine: Engine,
         control: ControlClient,
-        versions: Path,
-        reload: Callable[[], None],
+        versions: Path | None,
+        reload: Callable[[], None] | None,
         adapter_stage: AdapterStage | None = None,
         gpu: str | None = None,
     ):
@@ -863,6 +863,10 @@ class EngineContainer:
         start_id, head, publication = self.start_id, self.head, self.publication
         if publication is None:
             raise RuntimeError(f"the run's version {head} names no publication")
+        if self.versions is None or self.reload is None:
+            raise RuntimeError(
+                f"version {head}: run was deployed without a versions volume"
+            )
         # Reload only when a new start or newer version needs a fresh Volume view.
         reload_s = 0.0
         if (

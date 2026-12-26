@@ -8,6 +8,11 @@ dependencies = [
     "modal>=1.6.3",
 ]
 
+[project.optional-dependencies]
+lora = [
+    "zstandard; python_version < '3.14'",
+]
+
 [project.scripts]
 stitch = "stitch.cli:main"
 

@@ -1,6 +1,6 @@
 # Stitch Reference
 
-Detailed HTTP Control API, Volume v2 adapter layout, and module architecture for Stitch `v0.1.1`.
+Detailed HTTP Control API, Volume v2 adapter layout, and module architecture for Stitch `v0.2.0`.
 
 ## HTTP Control API
 
@@ -8,7 +8,7 @@ All Control API endpoints require Modal Proxy Auth (`Modal-Key` + `Modal-Secret`
 
 | Route | `StitchClient` Method | Request Body / Params | Response / Errors |
 | --- | --- | --- | --- |
-| `GET /info` | `client.info()` | — | `{"inference_url": "..."}` |
+| `GET /info` | `client.info()` | — | `{"inference_url": "...", "capabilities": {"gpu_delta", "lora", "adapters", "lora_codecs"}}` |
 | `GET /status` | `client.status(...)` | optional `start`, `start_id`, `head`, `publication` | `head`, `adapters_active`, `adapters_seq`, `inflight_adapters`, `serving`, `catching_up`, `gpus`, `engines`, optional `solver` |
 | `POST /start` | `client.start(...)` | `{"version": int, "publication": dict?}` | `{"inference_url", "start_id", ...status}`; `409` on kind/version conflict |
 | `POST /versions` | `client.publish_version(...)` | `{"version", "base_version", "start", "start_id", "publication"?}` | Barrier stats per engine; `409` wrong start/base, `422` all engines failed |
@@ -49,5 +49,7 @@ Engines mount the adapters Volume privately (`/stitch-adapters`, read-only), res
 - **`stitch/sglang.py`** — `SGLang` engine, `GpuOverride` / `resolve_for_gpu`, `gpu-delta` and LoRA sync integration.
 - **`stitch/solver.py`** — Trainer-paced autoscaling solver (`/steps` + `/load` -> target `min_containers`).
 - **`stitch/run.py` / `stitch/app.py`** — `RunConfig`, `PoolConfig`, `Run`, `create_run`, `stop_run`, Modal `Control` + `EnginePool` deployment, KV-aware routing, and `CompileCache`.
-- **`stitch/trainer.py`** — `commit_versions`, `upload_versions`, `commit_adapters`, and `stage_adapter_dir`.
+- **`stitch/sync.py`** — Trainer-agnostic high-level sync SDK (`GpuDeltaSync`, `LoraSync`, `MultiLoraSync`) with automatic Volume v2 `commit()` / off-Modal `batch_upload()` and multi-node barriers.
+- **`stitch/lora.py`** — Reusable `PinnedStagingBuffer`, zero-copy `writev` safetensors writer, and `BPXZ0002` compressed keyframe + byte-plane delta codec (supporting `zstandard` and Python 3.14 `compression.zstd`).
+- **`stitch/trainer.py`** — Volume primitives (`commit_volume`, `upload_dir`, `is_mounted_volume_path`, `stage_adapter_dir`) and Miles compat re-exports (`stitch/compat/miles.py`).
 - **`stitch/cli.py`** — `stitch status` and `stitch stop` operator CLI.
